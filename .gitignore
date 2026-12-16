@@ -20,3 +20,6 @@ private/
 !requirements.txt
 !core/templates/vat_main_2027.xlsx
 !tests/fixtures/**/*.pdf
+
+!docs/REFERENCE.md
+runtime/
