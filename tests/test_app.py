@@ -22,11 +22,11 @@ def _upload(path):
 class StreamlitTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(AppTest, 'file_uploader'), '需要支持文件上传的 Streamlit AppTest')
     def test_notes_are_local_and_workspace_scoped(self):
-        with TemporaryDirectory() as temporary, patch('core.workspace.WORKSPACE_ROOT', Path(temporary)), patch(
+        with TemporaryDirectory() as temporary, patch('core.workspace.WORKSPACE_ROOT', Path(temporary) / 'workspaces'), patch(
             'core.rule_compiler.model_configured', return_value=False
         ):
             key = workspace_key('默认企业')
-            app = AppTest.from_file(str(PROJECT_DIR / 'app.py')).run()
+            app = AppTest.from_file(str(PROJECT_DIR / 'dev_console.py')).run()
             self.assertIn(f'notes_{key}', [upload.key for upload in app.file_uploader])
             app.file_uploader(key=f'notes_{key}').set_value([('test.txt', '买卖合同计税依据'.encode(), 'text/plain')])
             app.radio(key=f'mode_{key}').set_value('模型语义编译').run()
@@ -40,8 +40,8 @@ class StreamlitTests(unittest.TestCase):
             self.assertFalse(app.exception)
 
     def test_mock_buttons_show_draft_trace_and_alert(self):
-        with TemporaryDirectory() as temporary, patch("mock_data_generator.DEFAULT_MOCK_DIR", Path(temporary)):
-            app = AppTest.from_file(str(PROJECT_DIR / "app.py")).run()
+        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary) / "workspaces"):
+            app = AppTest.from_file(str(PROJECT_DIR / "dev_console.py")).run()
             app.button[0].click().run()
             self.assertTrue(app.checkbox[0].value)
             app.button[1].click().run()
@@ -60,7 +60,7 @@ class StreamlitTests(unittest.TestCase):
             with patch("core.workspace.WORKSPACE_ROOT", directory / "workspaces"), patch(
                 "core.rule_compiler.model_configured", return_value=False
             ):
-                app = AppTest.from_file(str(PROJECT_DIR / "app.py")).run()
+                app = AppTest.from_file(str(PROJECT_DIR / "dev_console.py")).run()
                 app.file_uploader(key=f"history_ledgers_{key}").set_value([
                     _upload(ledger_path(directory, period, ".json")) for period in TRAINING_PERIODS
                 ])
@@ -71,7 +71,7 @@ class StreamlitTests(unittest.TestCase):
                 self.assertFalse(app.exception)
                 self.assertTrue(app.json)
 
-                new_session = AppTest.from_file(str(PROJECT_DIR / "app.py")).run()
+                new_session = AppTest.from_file(str(PROJECT_DIR / "dev_console.py")).run()
                 self.assertTrue(new_session.success)
                 self.assertTrue(any(item.value == "编译来源 · deterministic-offline" for item in new_session.text))
                 self.assertFalse(new_session.file_uploader(key=f"history_ledgers_{key}").value)

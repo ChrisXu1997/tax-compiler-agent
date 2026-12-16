@@ -1,6 +1,9 @@
 """Local single-company inbox, incremental learning and generation of unfiled drafts."""
 from dataclasses import dataclass, replace
+from datetime import datetime
 from hashlib import sha256
+
+from .prompts import SYSTEM_PROMPT
 from pathlib import Path
 from typing import Literal
 
@@ -21,7 +24,25 @@ from .workspace import _merge_update, _portion, dump_rulebook, parse_rulebook
 MAX_MEMORY = 64 * 1024 * 1024
 
 
+class ReviewItem(RuleModel):
+    tax: str
+    field: str
+    label: str
+    candidate_id: str | None
+    confidence: float
+    explanation: str
+
+
+class Receipt(RuleModel):
+    reviewed_at: str
+    model: str
+    prompt_sha256: str
+    share_notes: bool
+    decisions: list[ReviewItem]
+
+
 class Memory(RuleModel):
+    last_receipt: Receipt | None = None
     version: Literal[1] = 1
     ledgers: list[Ledger] = Field(default_factory=list)
     returns: list[Return] = Field(default_factory=list)
@@ -35,11 +56,18 @@ class Memory(RuleModel):
 
     def notes(self) -> ReviewNotes:
         # Keep import limits per batch. Reuse stable document numbers across batches.
-        texts = [*self.documents]
-        if self.feedback:
-            texts.append(''.join(self.feedback))
         lines = {}
-        for number, text in enumerate(texts, 1):
+        # Parse individual corrections within the per-upload budget. Newer evidence wins ties.
+        offset = 0
+        corrections = []
+        for memo in self.feedback:
+            parsed = ReviewNotes.parse([('feedback.txt', memo.encode())])
+            for ref, line in parsed.lines:
+                corrections.append((line, f'D{len(self.documents) + 1}-L{offset + int(ref.split("-L")[1])}'))
+            offset += len(memo.splitlines())
+        for line, ref in reversed(corrections):
+            lines.setdefault(line, ref)
+        for number, text in enumerate(self.documents, 1):
             parsed = ReviewNotes.parse([('note.md', text.encode())])
             for ref, line in parsed.lines:
                 lines.setdefault(line, f'D{number}-{ref.split("-")[1]}')
@@ -81,9 +109,36 @@ class Generation:
     revision: str
     feedback: tuple[str, ...]
     notes: ReviewNotes
+    receipt: Receipt | None = None
+
+    @property
+    def reviewed(self) -> int:
+        return len(self.receipt.decisions) if self.receipt else 0
 
 
-def _learn(memory: Memory, previous: Rules, notes: ReviewNotes) -> Rules:
+@dataclass(frozen=True)
+class Inventory:
+    revision: str
+    counts: tuple[int, int, int]
+    feedback_count: int
+    custom_count: int
+    pending: tuple[str, ...]
+    last_model: str | None
+    reviewed_at: str | None
+
+
+def inventory(home: Path) -> Inventory:
+    memory, revision = _read(home / 'memory.json')
+    return Inventory(revision, (len(memory.ledgers), len(memory.returns), len(memory.documents)),
+                     len(memory.feedback), len(memory.custom), tuple(memory.pending),
+                     memory.last_receipt.model if memory.last_receipt else None,
+                     memory.last_receipt.reviewed_at if memory.last_receipt else None)
+
+
+def _learn(memory: Memory, previous: Rules, notes: ReviewNotes, *, reviewer=None,
+           model: str | None = None, share_notes: bool = False) -> Rules:
+    options = dict(offline=reviewer is None, previous=previous, notes=notes,
+                   reviewer=reviewer, model=model, share_notes=share_notes and bool(notes.lines))
     memory.pending = []
     memory.paused = []
     if not memory.returns or not memory.ledgers:
@@ -91,7 +146,7 @@ def _learn(memory: Memory, previous: Rules, notes: ReviewNotes) -> Rules:
             memory.pending.append('请继续导入已申报税表和对应账表，每个税种至少 4 期。')
         return ()
     try:
-        current = compile_company_rules(memory.ledgers, memory.returns, previous=previous, notes=notes, offline=True)
+        current = compile_company_rules(memory.ledgers, memory.returns, **options)
     except IncompleteHistory as combined_error:
         # A newly introduced tax with too few examples must not suppress another ready tax.
         ready = []
@@ -100,7 +155,7 @@ def _learn(memory: Memory, previous: Rules, notes: ReviewNotes) -> Rules:
             if not forms:
                 continue
             try:
-                ready.extend(compile_company_rules(memory.ledgers, forms, previous=previous, notes=notes, offline=True))
+                ready.extend(compile_company_rules(memory.ledgers, forms, **options))
             except IncompleteHistory as exc:
                 if len({form.period[4] for form in forms}) > 1:
                     raise
@@ -126,10 +181,19 @@ def _read(path: Path) -> tuple[Memory, str]:
         raise ValueError('本地自动出表资料损坏或版本不匹配，已停止写入。请恢复备份。') from exc
 
 
-def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expected: str = '') -> Generation:
+def _store(path: Path, memory: Memory) -> str:
+    data = memory.model_dump_json().encode()
+    if len(data) > MAX_MEMORY:
+        raise ValueError('自动出表资料超出 64 MiB，未保存本次导入。')
+    atomic_write(path, data)
+    return sha256(data).hexdigest()
+
+
+def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expected: str | None = None,
+            service=None, share_notes: bool = False) -> Generation:
     path = home / 'memory.json'
     memory, revision = _read(path)
-    if feedback and revision != expected:
+    if expected is not None and revision != expected:
         raise ValueError('本地资料已经更新，请刷新后重新核对。')
     notices = []
     if files:
@@ -141,7 +205,27 @@ def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expe
     custom = memory.custom_files()
     taxpayer = same_taxpayer((taxpayer, memory.custom_fingerprint))
     notes = memory.notes()
-    saved = _learn(memory, previous, notes) if files or feedback else previous
+    write = bool(files or feedback or service is not None)
+    reviewed = []
+
+    def review(payload):
+        decisions = service.review(payload)
+        if decisions.keys() != {row['field'] for row in payload}:
+            raise ValueError('模型未完整审阅提交的候选栏位。')
+        for row in payload:
+            decision = decisions[row['field']]
+            reviewed.append(ReviewItem(tax=row['tax'], label=row['label'], **decision.model_dump()))
+        return decisions
+
+    reviewer = review if service is not None else None
+    saved = (_learn(memory, previous, notes, reviewer=reviewer,
+                    model=service.model if service else None, share_notes=share_notes) if write else previous)
+    if service is not None:
+        reviewed_taxes = {item.tax for item in reviewed}
+        unsupported = {tax for rule in saved for tax in rule.historical_tax_burden} - reviewed_taxes - set(memory.paused)
+        for tax in sorted(unsupported):
+            memory.paused.append(tax)
+            memory.pending.append(f'{tax} 没有可审阅的候选规则，已暂停出表。请核对历史账表与申报口径。')
     rules = tuple(_portion(rule, active) for rule in saved
                   if (active := rule.historical_tax_burden.keys() - set(memory.paused)))
     notices.extend(memory.pending)
@@ -149,17 +233,49 @@ def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expe
         notices.append('部分资料未提供纳税人识别号，请确认都属于本企业。')
     run = execute_company(memory.ledgers, rules) if rules else FilingRun((), ())
     books, issues = build_custom_reports(custom, memory.ledgers, taxpayer, notes,
-                                         saved_fingerprint=memory.custom_fingerprint)
-    if files or feedback:
+                                         saved_fingerprint=memory.custom_fingerprint,
+                                         reviewer=reviewer, share_notes=share_notes)
+    if service is not None and not reviewed:
+        if run.drafts or books:
+            notices.append('没有可供模型审阅的候选。请补充有变化的历史账表与申报记录。')
+        run, books = FilingRun((), run.notices), {}
+    receipt = Receipt(reviewed_at=datetime.now().astimezone().isoformat(timespec='seconds'),
+                      model=service.model, prompt_sha256=sha256(SYSTEM_PROMPT.encode()).hexdigest(),
+                      share_notes=share_notes, decisions=reviewed) if reviewed else None
+    if write:
+        memory.last_receipt = receipt
         memory.rulebook = dump_rulebook(saved) if saved else ''
-        data = memory.model_dump_json().encode()
-        if len(data) > MAX_MEMORY:
-            raise ValueError('自动出表资料超出 64 MiB，未保存本次导入。')
-        revision = sha256(data).hexdigest()
-        atomic_write(path, data)
+        revision = _store(path, memory)
     counts = len(memory.ledgers), len(memory.returns), len(memory.documents)
     return Generation(FilingRun(run.drafts, (*notices, *run.notices, *issues)), rules, books, counts,
-                      revision, tuple(memory.feedback), notes)
+                      revision, tuple(memory.feedback), notes, receipt)
+
+
+def generate_reviewed(home: Path, files: list[tuple[str, bytes]], service, *,
+                      share_notes: bool = False, expected: str | None = None) -> Generation:
+    """Explicit production action. Even a saved offline rule must be reviewed again."""
+    if service is None or not service.api_key.strip() or not service.model.strip():
+        raise ValueError('请先配置模型名称和 API Key。')
+    return _locked_update(home, files, '', expected, service, share_notes)
+
+
+def record_feedback(home: Path, revision: str, period: str, line: Line,
+                    revised: str, reason: str, scope: str) -> str:
+    """Save locally. Long-term feedback is retrieved on the next explicit review."""
+    memo = ReviewNotes.correction(period, line.field, line.amount, revised, reason, scope)
+    path = home / 'memory.json'
+    try:
+        with FileLock(str(home / 'memory.lock'), timeout=5):
+            memory, current = _read(path)
+            if not revision or current != revision:
+                raise ValueError('本地资料已经更新，请刷新后重新核对。')
+            if memo not in memory.feedback:
+                memory.feedback.append(memo)
+                memory.notes()
+                return _store(path, memory)
+            return current
+    except Timeout as exc:
+        raise ValueError('正在更新企业资料，请稍后重试。') from exc
 
 
 def _locked_update(home: Path, *args) -> Generation:

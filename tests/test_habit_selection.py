@@ -104,3 +104,12 @@ class HabitSelectionTests(unittest.TestCase):
         self.assertEqual(rule.formula, account_ref('6001.15', 'credit'))
         self.assertIn(FIRST, rule.alternatives)
         self.assertNotIn(rule.formula, rule.alternatives)
+        old = self.compile(f'{FIELD} 取科目 6001.15')
+        def review(payload):
+            target = next(x for x in payload if x['field'] == FIELD)
+            self.assertIsNotNone(target['previous']['candidate_id'])
+            self.assertNotIn('notes', target)
+            return _offline_decisions(payload)
+        chosen = self.selected(f'{FIELD} 取科目 6001.10', offline=False, previous=(old,),
+                               reviewer=review, model='account-review')
+        self.assertEqual(chosen.formula, rule.formula)

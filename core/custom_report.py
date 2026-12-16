@@ -1,4 +1,5 @@
-"""Local, model-free drafts from user-defined historical long-form tax returns."""
+"""Locally computed custom tax drafts with optional semantic review of verified candidates."""
+from collections.abc import Callable
 import csv
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,9 +15,10 @@ from .data_io import MAX_FILE_BYTES, MAX_NAME
 from .excel_import import MAX_ROWS
 from .filing_workflow import _ledger_index, _matching_ledger, quarter_for_month
 from .periods import row_period
-from .review_notes import ReviewNotes
+from .review_notes import IDENTIFIERS, ReviewNotes
+from .rule_compiler import Decision
 from .schema import (DUE_FIELDS, FORM_BY_KEY, FieldSpec, LEDGER_SOURCE, Ledger, MAX_HISTORY, MIN_HISTORY,
-                     MONEY_LIMIT, PERIOD_PATTERN, money, parse_amount)
+                     MONEY_LIMIT, PERIOD_PATTERN, account_ref, money, parse_amount)
 from .taxpayer import TAXPAYER_COLUMN, same_taxpayer, taxpayer_fingerprint
 
 
@@ -64,6 +66,9 @@ def _read(files: list[tuple[str, bytes]]) -> tuple[dict[tuple[str, str], _Period
                 raise ValueError('自定义税表没有数据行。')
         except (UnicodeDecodeError, csv.Error) as exc:
             raise ValueError('自定义税表须为 UTF-8 编码的有效 CSV。') from exc
+    for tax, frequency in groups:
+        if frequency == 'M' and (tax, 'Q') in groups:
+            raise ValueError(f'自定义税表同一税种不能混合月报和季报。请核对“{tax}”的申报期间。')
     return groups, fingerprint
 
 
@@ -239,6 +244,52 @@ def _learn(key: str, rows: _PeriodRows, sources: list[_Source]) -> _Rule:
     return match
 
 
+def _review_entry(field: str, tax: str, rule: _Rule, periods: list[str], hits: list[dict],
+                  names: set[str]) -> dict:
+    """Only a unique, exact local match reaches this point. No amount rows leave the caller."""
+    def redact(text: str) -> str:
+        for name in names:
+            text = text.replace(name, '***')
+        # Free text (including shared excerpts) may itself mention a balance or an identifier.
+        return re.sub(r'\d+(?:[.,，．]\d+)*', '***', IDENTIFIERS.sub('***', text))
+
+    source = rule.source
+    code = IDENTIFIERS.sub('masked', source.code)
+    ref = account_ref(code, source.side)
+    direction = '借方' if source.side == 'debit' else '贷方'
+    formula = ref if rule.rate == 1 else f'{ref} * {rule.rate:f}'
+    entry = {
+        'field': field, 'label': redact(rule.label), 'tax_rate_field': False, 'tax': redact(tax),
+        'history': {'periods': periods.copy(), 'source': LEDGER_SOURCE,
+                    'distinct_values': len(set(rule.targets)), 'zero_periods': rule.targets.count(0)},
+        'is_ledger_cross_check': False, 'candidate_count': 1,
+        'candidates': [{'id': 'c1', 'formula': formula,
+                        'sources': {ref: f'{code} {redact(source.name)} · {direction}发生额'},
+                        'errors_cents': [0] * len(periods), 'max_loo_error': '0'}],
+    }
+    if hits:
+        entry['notes'] = [{'ref': hit['ref'], 'text': redact(hit['text'])} for hit in hits]
+    return entry
+
+
+def _review(payload: list[dict], reviewer: Callable[[list[dict]], dict[str, Decision]]) -> dict[str, Decision]:
+    expected = {entry['field'] for entry in payload}
+    result = reviewer(payload)
+    if not isinstance(result, dict) or result.keys() != expected:
+        raise ValueError('通用税表模型响应缺少栏位或含未知栏位。')
+    checked = {}
+    for field, item in result.items():
+        if not isinstance(item, Decision):
+            raise ValueError('通用税表模型响应格式无效。')
+        # Revalidate even previously constructed Decision instances returned by the caller.
+        decision = Decision.model_validate(vars(item), strict=True)
+        if (decision.field != field or decision.candidate_id not in (None, 'c1')
+                or not decision.explanation.strip()):
+            raise ValueError('通用税表模型响应栏位不符、候选无效或解释为空。')
+        checked[field] = decision
+    return checked
+
+
 _WRAP = Alignment(vertical='center', wrap_text=True)
 
 
@@ -254,27 +305,35 @@ def _append(sheet, values):
     sheet.append(cells)
 
 
-def _workbook(book: Ledger, groups, notices: list[str]) -> bytes:
+def _workbook(book: Ledger, groups, notices: list[str], decisions: dict[str, Decision]) -> bytes:
     workbook = Workbook()
     draft = workbook.active
     draft.title = '自定义税表草稿'
     evidence = workbook.create_sheet('历史回测')
-    _append(draft, (*_COLUMNS[:-1], '草稿金额', '人工复核原因', '公式', '历史依据', '复核笔记', '本期账表期间'))
+    review_columns = ('模型解释', '模型置信度') if decisions else ()
+    _append(draft, (*_COLUMNS[:-1], '草稿金额', '人工复核原因', '公式', '历史依据', '复核笔记', '本期账表期间',
+                    *review_columns))
     _append(evidence, ('税种', '栏位编码', '栏位名称', '历史期间', '申报金额', '来源发生额', '回测金额', '差额'))
     for tax, periods, rules in groups:
         missing = 0
-        for rule, references in rules:
-            amount, reason = rule.apply(book)
+        for rule, references, field in rules:
+            decision = decisions[field] if field else None
+            review = (decision.explanation.strip(), decision.confidence) if decision else ()
+            if decision and decision.candidate_id is None:
+                amount, reason, formula = None, '模型未选择候选，请人工复核。', None
+            else:
+                amount, reason = rule.apply(book)
+                formula = rule.formula
             missing += amount is None
-            _append(draft, (book.period, tax, rule.key, rule.label, amount, reason, rule.formula,
-                            '、'.join(periods), references, '、'.join(book.source_periods or (book.period,))))
+            _append(draft, (book.period, tax, rule.key, rule.label, amount, reason, formula,
+                            '、'.join(periods), references, '、'.join(book.source_periods or (book.period,)), *review))
             for i, (period, target) in enumerate(zip(periods, rule.targets)):
                 base = rule.source.amounts[i] if rule.source else None
                 result = money(base * rule.rate) if base is not None else None
                 _append(evidence, (tax, rule.key, rule.label, period, target, base, result,
                                    result - target if result is not None else None))
         notices.append(f'{book.period} {tax} 自定义草稿共 {len(rules)} 栏，{missing} 栏留空。请人工复核后填报。')
-    for sheet, widths in ((draft, (14, 20, 18, 26, 19, 44, 39, 39, 38, 25)),
+    for sheet, widths in ((draft, (14, 20, 18, 26, 19, 44, 39, 39, 38, 25, 44, 16)),
                           (evidence, (20, 18, 26, 15, 19, 19, 19, 16))):
         for cell, width in zip(sheet[1], widths):
             sheet.column_dimensions[get_column_letter(cell.column)].width = width
@@ -288,8 +347,9 @@ def _workbook(book: Ledger, groups, notices: list[str]) -> bytes:
 
 
 def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], taxpayer: str | None,
-                         notes: ReviewNotes, *, saved_fingerprint: str | None = None
-                         ) -> tuple[dict[str, bytes], list[str]]:
+                         notes: ReviewNotes, *, saved_fingerprint: str | None = None,
+                         reviewer: Callable[[list[dict]], dict[str, Decision]] | None = None,
+                         share_notes: bool = False) -> tuple[dict[str, bytes], list[str]]:
     """Return one review workbook per future period. Normalized rows store their fingerprint separately."""
     groups, declared = _read(files)
     declared = same_taxpayer((declared, saved_fingerprint))
@@ -307,6 +367,8 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
     available = {'M': monthly, 'Q': (index.keys() - monthly) | {quarter_for_month(p) for p in monthly}}
     reports = {}
     current = {}
+    payload = []
+    names = {b.taxpayer_identity.name for b in ledgers if b.taxpayer_identity and b.taxpayer_identity.name}
     for (tax, frequency), history in sorted(groups.items()):
         periods = sorted(history)[-MAX_HISTORY:]
         if len(periods) < MIN_HISTORY:
@@ -320,7 +382,8 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
         future = sorted(p for p in available[frequency] if p > periods[-1])
         if not future:
             notices.append(f'{tax} 历史已至 {periods[-1]}，请补充后续未申报期间的单期余额表。')
-            continue
+            if reviewer is None:
+                continue
         rows = {p: history[p] for p in periods}
         sources = _sources(books)
         rules = []
@@ -328,7 +391,15 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
             rule = _learn(key, rows, sources)
             hits = notes.search(FieldSpec(key, rule.label, tax), [rule.source.label] if rule.source else [])
             references = '\n'.join(f"{hit['ref']} {hit['text']}" for hit in hits)
-            rules.append((rule, references))
+            field = None
+            if reviewer is not None and rule.source is not None:
+                field = f'custom_{len(payload) + 1}'
+                payload.append(_review_entry(field, tax, rule, periods, hits if share_notes else [], names))
+            rules.append((rule, references, field))
+        if reviewer is not None and not any(field for _, _, field in rules):
+            cadence = '月报' if frequency == 'M' else '季报'
+            notices.append(f'{tax}（{cadence}）没有可提交模型审阅的候选规则，未生成该税种草稿。请核对历史金额和科目口径。')
+            continue
         for period in future:
             try:
                 if period not in current:
@@ -337,6 +408,7 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
                 notices.append(f'{tax} {exc}')
                 continue
             reports.setdefault(period, []).append((tax, periods, rules))
-    output = {f'custom_{period}.xlsx': _workbook(current[period], reports[period], notices)
+    decisions = _review(payload, reviewer) if payload else {}
+    output = {f'custom_{period}.xlsx': _workbook(current[period], reports[period], notices, decisions)
               for period in sorted(reports)}
     return output, notices

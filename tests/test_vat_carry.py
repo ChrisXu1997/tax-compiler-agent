@@ -1033,12 +1033,12 @@ class VATCarryTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_new_session_uses_registered_filing_from_workspace(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
-            save_workspace_rulebook(Path(directory), key, self.rules)
-            path = Path(directory) / key / "rules.json"
+            save_workspace_rulebook(Path(directory) / "dev-workspaces", key, self.rules)
+            path = Path(directory) / "dev-workspaces" / key / "rules.json"
             rules_data = path.read_bytes()
-            app = AppTest.from_file(str(PROJECT / "app.py")).run()
+            app = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             app.file_uploader(key=f"filed_carry_{key}").set_value((
                 "已申报增值税主表.xlsx", filing_xlsx(NEXT, 198000, 10000, 14000, 3500, unified=True), XLSX_MIME,
             )).run()
@@ -1046,7 +1046,7 @@ class VATCarryTests(unittest.TestCase):
             app.button(key=f"save_filed_carry_{key}").click().run()
             self.assertFalse(app.exception)
             self.assertTrue(any("7,500.00" in item.value for item in app.success))
-            fresh = AppTest.from_file(str(PROJECT / "app.py")).run()
+            fresh = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             self.assertFalse(fresh.file_uploader(key=f"filed_carry_{key}").value)
             fresh.file_uploader(key=f"current_ledger_{key}").set_value([
                 ("余额表.xlsx", ledger_xlsx(AFTER_NEXT, 175000, 10000, 1000), XLSX_MIME),
@@ -1058,14 +1058,14 @@ class VATCarryTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_reuses_compared_filing_for_next_ledger_upload(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
-            save_workspace_rulebook(Path(directory), key, self.rules)
-            workspace = Path(directory) / key
+            save_workspace_rulebook(Path(directory) / "dev-workspaces", key, self.rules)
+            workspace = Path(directory) / "dev-workspaces" / key
             rules_data = (workspace / "rules.json").read_bytes()
             carry_path = workspace / "filed-vat-carry.json"
             current = ("下期余额表.xlsx", ledger_xlsx(AFTER_NEXT, 175000, 10000, 1000), XLSX_MIME)
-            app = AppTest.from_file(str(PROJECT / "app.py")).run()
+            app = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             app.file_uploader(key=f"current_ledger_{key}").set_value([
                 ("本期余额表.xlsx", ledger_xlsx(NEXT, 198000, 10000, 12000), XLSX_MIME), current,
             ]).run()
@@ -1094,7 +1094,7 @@ class VATCarryTests(unittest.TestCase):
             self.assertFalse(any(f"缺少紧邻上期 {NEXT}" in item.value for item in app.error))
             self.assertEqual((workspace / "rules.json").read_bytes(), rules_data)
 
-            fresh = AppTest.from_file(str(PROJECT / "app.py")).run()
+            fresh = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             fresh.file_uploader(key=f"current_ledger_{key}").set_value([current]).run()
             self.assertFalse(fresh.exception)
             due = fresh.dataframe[0].value.set_index("栏位").loc["按一般计税方法计算的应纳税额", "金额（元）"]

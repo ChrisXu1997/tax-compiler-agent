@@ -18,7 +18,7 @@ from core.workspace import dump_rulebook, load_workspace_rulebook, parse_ruleboo
 
 PERIODS = ("2025Q2", "2025Q3", "2025Q4", "2026Q1")
 CURRENT = "2026Q2"
-APP = Path(__file__).resolve().parents[1] / "app.py"
+APP = Path(__file__).resolve().parents[1] / "dev_console.py"
 PREFILL_SHEET = "旧版小规模纳税人主表预填"
 TAXED = (410000, 540000, 485000, 690000)
 EXEMPT = (80000, 125000, 161000, 99000)
@@ -220,7 +220,7 @@ class SmallVATTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_learns_small_scale_from_native_reports(self):
-        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary)), patch(
+        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary) / "workspaces"), patch(
             "core.rule_compiler.model_configured", return_value=False
         ):
             key = workspace_key("默认企业")

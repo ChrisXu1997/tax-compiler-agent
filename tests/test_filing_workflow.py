@@ -29,7 +29,7 @@ from core.workspace import (
 )
 from mock_data_generator import _quarter
 
-APP = Path(__file__).resolve().parents[1] / "app.py"
+APP = Path(__file__).resolve().parents[1] / "dev_console.py"
 
 
 def _document(name: str, rows: list[dict]) -> tuple[str, bytes, str]:
@@ -480,7 +480,7 @@ class FilingWorkflowTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_only_new_month_upload_across_sessions(self):
-        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary)), patch(
+        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary) / "workspaces"), patch(
             "core.rule_compiler.model_configured", return_value=False
         ):
             key = workspace_key("默认企业")

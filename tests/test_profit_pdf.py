@@ -16,7 +16,7 @@ from core.workspace import workspace_key
 from test_small_vat import tax_excel, tax_form
 from test_vat_carry import XLSX_MIME
 
-APP = Path(__file__).resolve().parents[1] / "app.py"
+APP = Path(__file__).resolve().parents[1] / "dev_console.py"
 FIXTURES = Path(__file__).with_name("fixtures") / "profit_pdf"
 HISTORY = tuple(zip(("2026M01", "2026M02", "2026M03", "2026M04"), (400000, 450000, 550000, 620000)))
 
@@ -114,7 +114,7 @@ class ProfitPDFTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_history_and_new_profit_pdfs_without_spreadsheet_conversion(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
             view = AppTest.from_file(str(APP)).run()
             view.radio(key=f"mode_{key}").set_value("离线数学匹配")
@@ -128,7 +128,7 @@ class ProfitPDFTests(unittest.TestCase):
             ])
             next(item for item in view.button if item.label == "编译企业专属税务规则").click().run()
             self.assertFalse(view.exception)
-            self.assertTrue((Path(directory) / key / "rules.json").exists())
+            self.assertTrue((Path(directory) / "dev-workspaces" / key / "rules.json").exists())
 
             for period, previous, revenue, expected in (
                 ("2026M05", "2026M04", 680000, 6800), ("2026M06", "2026M05", 570000, 5700),

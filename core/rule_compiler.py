@@ -361,6 +361,7 @@ def _verified_sales_sum(history: list[tuple[Ledger, Return]], rules: dict[str, R
 def compile_rules(
     ledgers: list[Ledger], returns: list[Return], *, offline: bool = False,
     client: OpenAI | None = None, model: str | None = None,
+    reviewer: Callable[[list[dict]], dict[str, Decision]] | None = None,
     taxes: frozenset[str] = frozenset(DUE_FIELDS),
     snapshots: dict[str, Decimal] | None = None,
     cumulative: dict[str, LedgerSnapshot] | None = None,
@@ -487,7 +488,8 @@ def compile_rules(
             matches = _unique_direct_match(matches)
         if matches:
             habit_ref = None
-            if offline:
+            # Include a revalidated prior choice before truncating the model's candidate list.
+            if offline or share_notes or spec.key in prior_rules:
                 preferred, habit_ref = _offline_preference(spec, matches, notes, prior_rules.get(spec.key))
                 if preferred is not None:
                     matches = [preferred, *(match for match in matches if match is not preferred)]
@@ -510,6 +512,10 @@ def compile_rules(
             payload.append(entry)
     if offline:
         decisions, compiler = _offline_decisions(payload), "deterministic-offline"
+    elif payload and reviewer is not None:
+        decisions, compiler = reviewer(payload), f'llm:{model}'
+        if decisions.keys() != candidates_by_field.keys():
+            raise ValueError('模型返回的栏位与候选范围不一致。')
     elif payload:
         decisions, compiler = _llm_decisions(payload, client, model)
     else:

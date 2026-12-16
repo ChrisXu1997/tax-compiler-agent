@@ -139,18 +139,18 @@ class CumulativeLedgerTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_reopens_workspace_and_accepts_one_current_file_per_month(self):
-        with TemporaryDirectory() as destination, patch("core.workspace.WORKSPACE_ROOT", Path(destination)):
+        with TemporaryDirectory() as destination, patch("core.workspace.WORKSPACE_ROOT", Path(destination) / "workspaces"):
             key = workspace_key("默认企业")
-            app = AppTest.from_file(str(ROOT / "app.py")).run()
+            app = AppTest.from_file(str(ROOT / "dev_console.py")).run()
             app.radio(key=f"mode_{key}").set_value("离线数学匹配")
             app.file_uploader(key=f"history_ledgers_{key}").set_value(self.uploads[:5])
             app.file_uploader(key=f"history_returns_{key}").set_value([return_upload(item) for item in self.returns])
             next(item for item in app.button if item.label == "编译企业专属税务规则").click().run()
             self.assertFalse(app.exception)
-            self.assertTrue((Path(destination) / key / "rules.json").exists())
+            self.assertTrue((Path(destination) / "dev-workspaces" / key / "rules.json").exists())
 
             for index, expected in ((5, Decimal("23.04")), (6, Decimal("26.40"))):
-                fresh = AppTest.from_file(str(ROOT / "app.py")).run()
+                fresh = AppTest.from_file(str(ROOT / "dev_console.py")).run()
                 self.assertFalse(fresh.file_uploader(key=f"history_ledgers_{key}").value)
                 fresh.file_uploader(key=f"current_ledger_{key}").set_value([self.uploads[index]]).run()
                 self.assertFalse(fresh.exception)

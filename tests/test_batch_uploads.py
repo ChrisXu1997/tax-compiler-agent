@@ -294,9 +294,9 @@ class BatchUploadTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_compiles_equivalent_copies_then_accepts_only_current_ledger(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
-            app = AppTest.from_file(str(ROOT / "app.py")).run()
+            app = AppTest.from_file(str(ROOT / "dev_console.py")).run()
             app.radio(key=f"mode_{key}").set_value("离线数学匹配")
             app.file_uploader(key=f"history_ledgers_{key}").set_value([
                 ("全年账表.xlsx", self.history_ledgers, XLSX_MIME), ("账表副本.json", self.ledger_json, "application/json"),
@@ -306,9 +306,9 @@ class BatchUploadTests(unittest.TestCase):
             ])
             next(item for item in app.button if item.label == "编译企业专属税务规则").click().run()
             self.assertFalse(app.exception)
-            self.assertTrue((Path(directory) / key / "rules.json").exists())
+            self.assertTrue((Path(directory) / "dev-workspaces" / key / "rules.json").exists())
 
-            fresh = AppTest.from_file(str(ROOT / "app.py")).run()
+            fresh = AppTest.from_file(str(ROOT / "dev_console.py")).run()
             self.assertFalse(fresh.file_uploader(key=f"history_returns_{key}").value)
             fresh.file_uploader(key=f"current_ledger_{key}").set_value([
                 ("本期账表.xlsx", self.holdout, XLSX_MIME), ("本期账表副本.zip", self.holdout_zip, ZIP_MIME),
@@ -320,9 +320,9 @@ class BatchUploadTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_uses_history_zip_and_reopens_with_current_zip_only(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
-            app = AppTest.from_file(str(ROOT / "app.py")).run()
+            app = AppTest.from_file(str(ROOT / "dev_console.py")).run()
             app.radio(key=f"mode_{key}").set_value("离线数学匹配")
             app.file_uploader(key=f"history_bundle_{key}").set_value(("历史资料.zip", self.mixed_sources_bundle, ZIP_MIME))
             next(item for item in app.button if item.label == "编译企业专属税务规则").click().run()
@@ -330,7 +330,7 @@ class BatchUploadTests(unittest.TestCase):
             self.assertFalse(app.error)
             self.assertTrue(any("现金流水汇总.csv" in item.value for item in app.text))
             self.assertTrue(any("科目余额表" in item.value and "4 期训练资料" in item.value for item in app.caption))
-            fresh = AppTest.from_file(str(ROOT / "app.py")).run()
+            fresh = AppTest.from_file(str(ROOT / "dev_console.py")).run()
             self.assertFalse(fresh.file_uploader(key=f"history_bundle_{key}").value)
             self.assertFalse(fresh.file_uploader(key=f"history_ledgers_{key}").value)
             fresh.file_uploader(key=f"current_ledger_{key}").set_value([("本期账表.zip", self.mixed_current_zip, ZIP_MIME)]).run()

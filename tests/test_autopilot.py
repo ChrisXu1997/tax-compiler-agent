@@ -31,7 +31,7 @@ class AutomaticTests(unittest.TestCase):
         from io import BytesIO
         from zipfile import ZipFile
         from openpyxl import load_workbook
-        from app import _all_reports
+        from dev_console import _all_reports
         from mock_data_generator import automatic_example
         data = automatic_example()
         result = generate(self.home, [('example.zip', data)])
@@ -168,8 +168,32 @@ class AutomaticTests(unittest.TestCase):
         self.assertEqual(updated.counts[:2], (5, 4))
 
     @unittest.skipUnless(hasattr(AppTest, 'file_uploader'), '需要支持上传的 Streamlit')
+    def test_dev_console_isolates_existing_company_and_mock_files(self):
+        path = str(Path(__file__).resolve().parents[1] / 'dev_console.py')
+        generate(self.home, [self.current, ('private.md', '仅供正式复核'.encode()), *self.history])
+        before = (self.home / 'memory.json').read_bytes()
+        dev = self.root / 'dev-workspaces'
+        with patch('core.workspace.WORKSPACE_ROOT', self.home.parent), patch(
+            'mock_data_generator.DEFAULT_MOCK_DIR', self.root / 'mock'
+        ):
+            app = AppTest.from_file(path, default_timeout=20).run()
+            self.assertFalse(app.exception)
+            self.assertFalse(any('仅供正式复核' in item.value for item in app.text))
+            self.assertFalse(app.dataframe)
+            app.file_uploader(key='auto_' + self.home.name).set_value([
+                (name, data, 'application/octet-stream') for name, data in [self.current, *self.history]
+            ]).run()
+            self.assertFalse(app.exception)
+            self.assertTrue((dev / self.home.name / 'memory.json').is_file())
+            self.assertEqual((self.home / 'memory.json').read_bytes(), before)
+            app.button[0].click().run()
+            self.assertFalse(app.exception)
+            self.assertTrue(ledger_path(dev / 'mock', HOLDOUT_PERIOD).is_file())
+            self.assertFalse((self.root / 'mock').exists())
+
+    @unittest.skipUnless(hasattr(AppTest, 'file_uploader'), '需要支持上传的 Streamlit')
     def test_ui_upload_and_reopen(self):
-        path = str(Path(__file__).resolve().parents[1] / 'app.py')
+        path = str(Path(__file__).resolve().parents[1] / 'dev_console.py')
         with patch('core.workspace.WORKSPACE_ROOT', self.root / 'workspaces'):
             app = AppTest.from_file(path, default_timeout=20).run()
             key = 'auto_' + self.home.name

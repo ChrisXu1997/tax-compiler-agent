@@ -148,14 +148,14 @@ class FilingVerificationTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_blind_test_keeps_workspace_rules_and_exports_independent_results(self):
         key = workspace_key("默认企业")
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)), patch(
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"), patch(
             "core.rule_compiler.model_configured", return_value=False,
         ):
-            root = Path(directory)
+            root = Path(directory) / "dev-workspaces"
             save_workspace_rulebook(root, key, (self.rules,))
             workspace = root / key / "rules.json"
             before = workspace.read_bytes()
-            app = AppTest.from_file(str(PROJECT / "app.py")).run()
+            app = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             current = ledger_path(self.root, HOLDOUT_PERIOD)
             actual = return_path(self.root, HOLDOUT_PERIOD)
             mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -344,12 +344,12 @@ class FilingVerificationTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_compares_after_draft_and_retains_persisted_rules(self):
         key = workspace_key("默认企业")
-        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary)):
-            root = Path(temporary)
+        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary) / "workspaces"):
+            root = Path(temporary) / "dev-workspaces"
             save_workspace_rulebook(root, key, (self.rules,))
             rule_path = root / key / "rules.json"
             original = rule_path.read_bytes()
-            app = AppTest.from_file(str(PROJECT / "app.py")).run()
+            app = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             self.assertFalse(any(item.label == "同期已申报税表" for item in app.file_uploader))
             current = ledger_path(self.root, HOLDOUT_PERIOD, ".json")
             app.file_uploader(key=f"current_ledger_{key}").set_value([

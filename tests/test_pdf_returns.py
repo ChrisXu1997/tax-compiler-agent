@@ -111,9 +111,9 @@ class PDFReturnTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_trains_with_pdf_and_reuses_rules_with_current_ledger_only(self):
-        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch("core.workspace.WORKSPACE_ROOT", Path(directory) / "workspaces"):
             key = workspace_key("默认企业")
-            app = AppTest.from_file(str(PROJECT / "app.py")).run()
+            app = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             app.radio(key=f"mode_{key}").set_value("离线数学匹配")
             app.file_uploader(key=f"history_ledgers_{key}").set_value([
                 ("历史余额表.pdf", (LEDGER_FIXTURES / "numbered_history.pdf").read_bytes(), "application/pdf")
@@ -123,9 +123,9 @@ class PDFReturnTests(unittest.TestCase):
             ])
             next(item for item in app.button if item.label == "编译企业专属税务规则").click().run()
             self.assertFalse(app.exception)
-            self.assertTrue((Path(directory) / key / "rules.json").exists())
+            self.assertTrue((Path(directory) / "dev-workspaces" / key / "rules.json").exists())
 
-            fresh = AppTest.from_file(str(PROJECT / "app.py")).run()
+            fresh = AppTest.from_file(str(PROJECT / "dev_console.py")).run()
             self.assertFalse(fresh.file_uploader(key=f"history_returns_{key}").value)
             fresh.file_uploader(key=f"current_ledger_{key}").set_value([
                 ("本期财务报表.pdf", (LEDGER_FIXTURES.parent / "profit_pdf" / "mixed_financial_2027M05.pdf").read_bytes(),

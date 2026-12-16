@@ -17,7 +17,7 @@ from core.tax_executor import render_workpaper
 from core.workspace import dump_rulebook, parse_rulebook, workspace_key
 from test_small_vat import tax_excel, tax_form, workbook
 
-APP = Path(__file__).resolve().parents[1] / "app.py"
+APP = Path(__file__).resolve().parents[1] / "dev_console.py"
 MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 QUARTERS = ("2025Q1", "2025Q2", "2025Q3", "2025Q4")
 AMOUNTS = (400000, 510000, 570000, 690000)
@@ -271,7 +271,7 @@ class ProfitWorkflowTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(AppTest, "file_uploader"), "需要支持文件上传的 Streamlit AppTest")
     def test_streamlit_next_month_uses_cumulative_profit_in_shared_workbook(self):
-        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary)), patch(
+        with TemporaryDirectory() as temporary, patch("core.workspace.WORKSPACE_ROOT", Path(temporary) / "workspaces"), patch(
             "core.rule_compiler.model_configured", return_value=False
         ):
             key = workspace_key("默认企业")
