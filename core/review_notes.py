@@ -8,7 +8,7 @@ from unicodedata import normalize
 
 from decimal import Decimal
 
-from .schema import FieldSpec, parse_amount
+from .schema import ACCOUNT_PATTERN, PERIOD_PATTERN, FieldSpec, parse_amount
 
 MAX_DOCUMENTS = 8
 MAX_BYTES = 128 * 1024
@@ -48,11 +48,37 @@ class ReviewNotes:
                 raise ValueError(f'历史笔记 D{number} 请另存为 UTF-8 文本。') from exc
             if not text.strip() or '\x00' in text:
                 raise ValueError(f'历史笔记 D{number} 为空或含二进制数据。')
+            if '# 人工复核与红线预警底稿' in text and '规则 SHA-256' in text:
+                raise ValueError(f'历史笔记 D{number} 含系统生成的复核底稿，请单独导入人工记录。')
             for index, line in enumerate(text.splitlines(), 1):
                 clean = ' '.join(line.split())
                 if clean and not clean.startswith('[仅当期]'):
                     lines.setdefault(clean, f'D{number}-L{index}')
         return cls(tuple((ref, line) for line, ref in lines.items()))
+
+    def account_habit(self, spec: FieldSpec) -> tuple[str, str] | None:
+        """Return a source reference and code only for consistent, whole-line instructions."""
+        if not self.lines:
+            return None
+        field = rf'(?:{re.escape(spec.label)}|{re.escape(spec.key)})'
+        directive = re.compile(
+            rf'(?:{field}|\[长期建议\] {field}(?: {PERIOD_PATTERN})?)'
+            rf' *(?:: *)?取科目 *({ACCOUNT_PATTERN})[。.]?'
+        )
+        selected = None
+        # Search the full lines, not clipped or top-ranked snippets. Any unclear
+        # account instruction for this field vetoes an otherwise valid choice.
+        for ref, text in self.lines:
+            if spec.label not in text and spec.key not in text:
+                continue
+            if not re.search(rf'科目|取数|不|勿|禁止|停用|作废|撤销|取消|弃用|改用|{ACCOUNT_PATTERN}', text):
+                continue
+            match = directive.fullmatch(text)
+            if not match or (selected and selected[1] != match[1]):
+                return None
+            if selected is None:
+                selected = ref, match[1]
+        return selected
 
     def search(self, spec: FieldSpec, sources: Iterable[str]) -> list[dict[str, str]]:
         if not self.lines:

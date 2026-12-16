@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pandas as pd
 import streamlit as st
 
+from core.autopilot import Generation, generate, save_feedback
 from core.cumulative_cache import remember_cumulative
 from core.data_io import (
     REPORT_SUFFIXES, parse_history_bundle, parse_ledger, parse_ledger_uploads, parse_return, parse_return_uploads,
@@ -30,7 +31,7 @@ from core.workspace import (
 )
 from mock_data_generator import (
     DEFAULT_MOCK_DIR, HOLDOUT_PERIOD, TRAINING_PERIODS,
-    generate_mock_data, ledger_path, return_path,
+    automatic_example, generate_mock_data, ledger_path, return_path,
 )
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -78,9 +79,12 @@ def _mock_current_ledger():
     return parse_ledger(path.name, read_path(path))
 
 
-def _show_draft(item: FilingDraft, workspace: str | None, *, filed_closing: Decimal | None = None) -> None:
+def _show_draft(item: FilingDraft, workspace: str | None, *, filed_closing: Decimal | None = None,
+                automatic: Generation | None = None) -> None:
     draft, ruleset = item.draft, item.rules
     scope = workspace or "mock"
+    if automatic:
+        scope = 'auto_' + scope
     taxes = "、".join(draft.tax_burden)
     file_stem = f"{draft.period}_{'_'.join(draft.tax_burden)}"
     st.subheader(f"{draft.period} · {taxes}")
@@ -130,14 +134,17 @@ def _show_draft(item: FilingDraft, workspace: str | None, *, filed_closing: Deci
             if line.audit and line.amount is not None:
                 st.text(f"账载复核金额 {line.amount:,.2f} 元")
     st.download_button("下载 Markdown 复核底稿", render_workpaper(draft, ruleset),
-                       file_name=f"{file_stem}_review.md", mime="text/markdown", key=f"review_{file_stem}")
+                       file_name=f"{file_stem}_review.md", mime="text/markdown", key=f"review_{scope}_{file_stem}")
     st.download_button("下载 Excel 申报草稿", draft_xlsx(draft, ruleset.source_layouts),
-                       file_name=f"{file_stem}_draft.xlsx", key=f"excel_{file_stem}",
+                       file_name=f"{file_stem}_draft.xlsx", key=f"excel_{scope}_{file_stem}",
                        mime=XLSX_MIME, help="从已识别的正式表式编译后，工作簿可提供主表预填页。")
     editable = {line.field: line for line in draft.lines if not line.audit}
     if editable:
         with st.expander('记录人工复核意见'):
-            st.caption('记录只供复核。下载后可在下次编译时作为历史笔记导入。仅长期建议中的原因参与检索，请勿填写敏感信息。')
+            if automatic:
+                st.caption('仅当期的意见保留在本机。长期建议的原因用于后续检索。金额须以正式申报表为准。')
+            else:
+                st.caption('记录只供复核。下载后可在下次编译时作为历史笔记导入。仅长期建议中的原因参与检索，请勿填写敏感信息。')
             prefix = f'correction_{scope}_{file_stem}_{draft.rule_digest}'
             selected = st.selectbox('修改栏位', list(editable), format_func=lambda k: editable[k].label, key=prefix)
             line = editable[selected]
@@ -150,8 +157,15 @@ def _show_draft(item: FilingDraft, workspace: str | None, *, filed_closing: Deci
                     memo = ReviewNotes.correction(draft.period, selected, line.amount, revised, reason, duration)
                     st.download_button('下载复核记录', memo, f'{file_stem}_{selected}.md', 'text/markdown',
                                        key=entry + '_save')
-                except ValueError as exc:
+                    if automatic and workspace and st.button('保存到本地复核记录', key=entry + '_remember'):
+                        save_feedback(WORKSPACE_ROOT / workspace, automatic.revision, draft.period,
+                                      line, revised, reason, duration)
+                        st.session_state['saved_' + workspace] = True
+                        st.rerun()
+                except (OSError, ValueError) as exc:
                     st.warning(str(exc))
+    if automatic:
+        return
     with st.expander(f"{draft.period} · 对照已申报税表"):
         uploads = st.file_uploader(
             "同期已申报税表", type=BATCH_EXTENSIONS, accept_multiple_files=True,
@@ -355,6 +369,79 @@ def _show_blind_test() -> None:
                                file_name="tax-compiler-blind-test.zip", mime="application/zip")
 
 
+def _queue_import(widget: str) -> None:
+    uploads = st.session_state.get(widget, [])
+    st.session_state[widget + '_pending'] = [(f.name, f.getvalue()) for f in uploads]
+    st.session_state.pop(widget, None)
+
+
+def _all_reports(result: Generation) -> bytes:
+    buffer = BytesIO()
+    with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
+        for item in result.run.drafts:
+            draft = item.draft
+            stem = f"{draft.period}_{'_'.join(draft.tax_burden)}"
+            archive.writestr(stem + '_draft.xlsx', draft_xlsx(draft, item.rules.source_layouts))
+            archive.writestr(stem + '_review.md', render_workpaper(draft, item.rules))
+        for name, data in result.custom.items():
+            archive.writestr(name, data)
+        if result.run.notices:
+            archive.writestr('复核提醒.txt', '\n'.join(result.run.notices))
+    return buffer.getvalue()
+
+
+def _automatic(key: str) -> None:
+    home = WORKSPACE_ROOT / key
+    widget = 'auto_' + key
+    st.header('导入资料，自动生成税表')
+    st.write('首次导入至少 4 期已申报税表、同期账表和本期账表。以后只需补充新资料，可随时加入会计习惯。')
+    st.caption('自动模式离线计算。资料保存在本机，历史税表视为已申报，请勿导入草稿。')
+    st.file_uploader('账表、已申报税表、会计笔记或 ZIP', type=[*BATCH_EXTENSIONS, 'md', 'txt'],
+                     accept_multiple_files=True, key=widget, on_change=_queue_import, args=(widget,))
+    with st.expander('查看导入格式和示例'):
+        st.write('账表可用科目余额表或利润表。标准税表支持增值税、印花税的已适配表式。PDF 需要文字层。')
+        st.write('会计习惯用 UTF-8 的 TXT 或 Markdown，每行一条。建议注明栏位全名和科目编码。')
+        st.code('服务等销售额 取科目 6001.02\n买卖合同计税依据 核对当期采购合同', language='text')
+        st.write('其他税种可按样例的五列顺序使用单工作表 Excel 或 UTF-8 CSV，每个栏位每期一行，配套单期科目余额表。')
+        st.caption('试用请先切换到单独的空白工作区，再把下面的仿真包直接拖入上传框。不要和正式账表混用。')
+        st.download_button('下载自动出表仿真包', automatic_example(), 'auto-example.zip', 'application/zip')
+        sample = '期间,税种,栏位编码,栏位名称,申报金额\n' + ''.join(
+            f'2025Q{i},房产税,001,应纳房产税,{v}.00\n' for i, v in enumerate([1200, 1300, 1100, 1450], 1))
+        st.download_button('下载通用税表样例', sample.encode('utf-8-sig'), 'history.tax.csv', 'text/csv')
+    files = st.session_state.pop(widget + '_pending', [])
+    if not files and not (home / 'memory.json').exists():
+        return
+    try:
+        with st.spinner('正在核对企业、配对期间并回测规则…'):
+            result = generate(home, files)
+    except (OSError, ValueError) as exc:
+        st.error(f'自动出表未完成，未覆盖已有资料。{exc}')
+        return
+    if st.session_state.pop('saved_' + key, False):
+        st.success('复核记录已保存在本机。')
+    books, returns, notes = result.counts
+    st.caption(f'本地历史 · {books} 份账表 · {returns} 期标准税表 · {notes} 份笔记 · {len(result.feedback)} 条复核记录')
+    for group in result.rules:
+        taxes = '、'.join(group.historical_tax_burden)
+        st.text(f'{taxes} · 已学习 {group.periods[0]} 至 {group.periods[-1]} · {len(group.rules)} 条已回测规则')
+    if result.feedback or result.notes.lines:
+        with st.expander('查看本地会计笔记和复核记录'):
+            for ref, line in result.notes.lines:
+                st.text(f'{ref}  {line}')
+            for memo in result.feedback:
+                st.text(memo)
+    for notice in result.run.notices:
+        st.warning(notice)
+    if result.run.drafts or result.custom:
+        st.download_button('下载全部草稿与复核资料', _all_reports(result), 'tax-drafts.zip', 'application/zip',
+                           type='primary')
+    for name, data in result.custom.items():
+        st.subheader(f'{name[7:-5]} · 通用税表草稿')
+        st.download_button('下载通用税表和逐期回测', data, name, XLSX_MIME, key=widget + name)
+    for item in result.run.drafts:
+        _show_draft(item, key, automatic=result)
+
+
 def main() -> None:
     st.set_page_config(page_title="TaxCompiler-Agent", layout="wide")
     st.title("TaxCompiler-Agent")
@@ -383,7 +470,13 @@ def main() -> None:
     widget_scope = "mock" if mock else key or "invalid"
     rules = _rules_for_workspace(mock, key)
 
-    left, right = st.columns(2)
+    if key is not None:
+        auto_tab, advanced = st.tabs(['自动出表', '手动编译与独立盲测'])
+        with auto_tab:
+            _automatic(key)
+    else:
+        advanced = st.container()
+    left, right = advanced.columns(2)
     with left:
         st.header("编译企业专属税务规则")
         st.caption(f"每个税种至少导入 {MIN_HISTORY} 期历史申报表和对应账表，训练采用最近最多 {MAX_HISTORY} 期。"
@@ -479,7 +572,8 @@ def main() -> None:
                 st.warning(notice)
             for item in run.drafts:
                 _show_draft(item, key, filed_closing=filed_balances.get(item.draft.period))
-    _show_blind_test()
+    with advanced:
+        _show_blind_test()
 
 
 if __name__ == "__main__":

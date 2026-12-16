@@ -3,7 +3,8 @@
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from io import BytesIO
+import csv
+from io import BytesIO, StringIO
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -24,15 +25,15 @@ from .excel_import import (
     ACCOUNT_LEVEL, AUXILIARY_DETAIL, LEDGER_COLUMNS, LEDGER_SHEET, MAX_BATCH_PERIODS, MAX_EXPANDED_BYTES,
     MAX_ROWS, OPENING_COLUMNS, PARENT_ACCOUNT,
     RETURN_COLUMNS, RETURN_SHEETS, TEXT_DELIMITERS,
-    read_tabular,
+    _open_sheets, read_tabular,
 )
 from .ledger_money import yuan_inputs
 from .pdf_import import read_pdf_financial, read_pdf_return
 from .periods import clean, explicit_month
 from .schema import (
-    ACCOUNT_PATTERN, FORM_BY_KEY, OFFICIAL_LAYOUTS, PERIOD_PATTERN, PROFIT_REVENUE, PROFIT_REVENUE_LABEL,
+    ACCOUNT_PATTERN, DUE_FIELDS, FORM_BY_KEY, OFFICIAL_LAYOUTS, PERIOD_PATTERN, PROFIT_REVENUE, PROFIT_REVENUE_LABEL,
     PROFIT_SOURCE, Account, Ledger, ReportTypeNotFound, Return, SourceKind,
-    is_vat_credit_balance, merge_returns, parse_amount,
+    field_tax, is_vat_credit_balance, merge_returns, parse_amount,
 )
 from .taxpayer import (
     TAXPAYER_ALIASES, TAXPAYER_COLUMN, TAXPAYER_NAME_ALIASES, TAXPAYER_NAME_COLUMN,
@@ -79,7 +80,38 @@ def read_path(path: Path) -> bytes:
     return data
 
 
-def _archive_reports(name: str, data: bytes) -> Iterator[tuple[PurePosixPath, bytes]]:
+_NOTE_SUFFIXES = ('.txt', '.md')
+
+
+def _workbook_size(label: str, data: bytes) -> int:
+    try:
+        with ZipFile(BytesIO(data)) as workbook:
+            parts = workbook.infolist()
+            if any(item.flag_bits & 1 or item.compress_type not in {ZIP_STORED, ZIP_DEFLATED} for item in parts):
+                raise ValueError(f"{label} 已加密或压缩方式不受支持。")
+            return sum(item.file_size for item in parts)
+    except BadZipFile as exc:
+        raise ValueError(f"{label} 无法读取为 Excel 工作簿。") from exc
+
+
+@dataclass
+class _UploadBudget:
+    report_bytes: int = 0
+    workbook_bytes: int = 0
+
+    def add_reports(self, name: str, size: int) -> None:
+        self.report_bytes += size
+        if self.report_bytes > MAX_EXPANDED_BYTES:
+            raise ValueError(f"{name} 的报表解压后总大小超过 64 MiB，请分批导入。")
+
+    def add_workbook(self, name: str, size: int) -> None:
+        self.workbook_bytes += size
+        if self.workbook_bytes > MAX_EXPANDED_BYTES:
+            raise ValueError(f"{name} 中 Excel 工作簿解压后总大小超过 64 MiB，请分批导入。")
+
+
+def _archive_reports(name: str, data: bytes, *, mixed_budget: _UploadBudget | None = None,
+                     ) -> Iterator[tuple[PurePosixPath, bytes]]:
     """Read a batch archive without creating files or taking paths from the archive."""
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"{name} 超过 10 MiB。")
@@ -103,7 +135,8 @@ def _archive_reports(name: str, data: bytes) -> Iterator[tuple[PurePosixPath, by
                 if key in seen:
                     raise ValueError(f"{name} 含重名报表：{path}。")
                 seen.add(key)
-                if path.suffix.lower() not in REPORT_SUFFIXES:
+                if path.suffix.lower() not in REPORT_SUFFIXES and not (
+                        mixed_budget is not None and path.suffix.lower() in _NOTE_SUFFIXES):
                     raise ValueError(f"{name} 的 {path} 格式不受支持。请仅打包原始报表。")
                 if entry.flag_bits & 1 or entry.compress_type not in {ZIP_STORED, ZIP_DEFLATED}:
                     raise ValueError(f"{name} 的 {path} 已加密或压缩方式不受支持。")
@@ -112,26 +145,15 @@ def _archive_reports(name: str, data: bytes) -> Iterator[tuple[PurePosixPath, by
                 files.append((path, entry))
             if not files:
                 raise ValueError(f"{name} 未包含可导入报表。")
-            if sum(entry.file_size for _, entry in files) > MAX_EXPANDED_BYTES:
-                raise ValueError(f"{name} 的报表解压后总大小超过 64 MiB，请分批导入。")
-            workbook_bytes = 0
+            budget = mixed_budget if mixed_budget is not None else _UploadBudget()
+            budget.add_reports(name, sum(entry.file_size for _, entry in files))
             for path, entry in files:
                 with archive.open(entry) as stream:
                     contents = stream.read(MAX_FILE_BYTES + 1)
                 if len(contents) > MAX_FILE_BYTES:
                     raise ValueError(f"{name} 的 {path} 超过 10 MiB。")
                 if path.suffix.lower() == ".xlsx":
-                    try:
-                        with ZipFile(BytesIO(contents)) as workbook:
-                            parts = workbook.infolist()
-                            if any(item.flag_bits & 1 or item.compress_type not in {ZIP_STORED, ZIP_DEFLATED}
-                                   for item in parts):
-                                raise ValueError(f"{name} 的 {path} 已加密或压缩方式不受支持。")
-                            workbook_bytes += sum(item.file_size for item in parts)
-                    except BadZipFile as exc:
-                        raise ValueError(f"{name} 的 {path} 无法读取为 Excel 工作簿。") from exc
-                    if workbook_bytes > MAX_EXPANDED_BYTES:
-                        raise ValueError(f"{name} 中 Excel 工作簿解压后总大小超过 64 MiB，请分批导入。")
+                    budget.add_workbook(name, _workbook_size(f"{name} 的 {path}", contents))
                 yield path, contents
     except (BadZipFile, CompressionError, OSError, UnicodeError) as exc:
         raise ValueError(f"{name} 的压缩包或其中的 Excel 工作簿损坏，请重新导出。") from exc
@@ -518,16 +540,38 @@ def _parse_return_rows(name: str, period: str, rows: list[dict], *, embedded_lay
     return combined
 
 
-def _parse_returns(name: str, data: bytes, *, batch: bool) -> list[Return]:
-    suffix = Path(name).suffix.lower()
-    rows = _records(name, data, ledger=False, batch=batch)
+def _returns_from_records(name: str, rows: list[dict], *, batch: bool) -> list[Return]:
     groups = _rows_by_period(name, rows, batch=batch)
-    return [_parse_return_rows(name, period, groups[period], embedded_layouts=suffix != ".json")
+    native = Path(name).suffix.lower() != '.json'
+    return [_parse_return_rows(name, period, groups[period], embedded_layouts=native)
             for period in sorted(groups)]
+
+
+def _parse_returns(name: str, data: bytes, *, batch: bool) -> list[Return]:
+    rows = _records(name, data, ledger=False, batch=batch)
+    return _returns_from_records(name, rows, batch=batch)
 
 
 def parse_return(name: str, data: bytes) -> Return:
     return _parse_returns(name, data, batch=False)[0]
+
+
+def merge_imported_return(prior: Return, form: Return) -> Return:
+    """Deduplicate overlapping flat exports in the automatic inbox only."""
+    if prior.period != form.period:
+        raise ValueError('只能合并同一所属期的申报资料。')
+    taxpayer = same_taxpayer((prior.taxpayer, form.taxpayer))
+    if not prior.source_layouts and not form.source_layouts:
+        for key in prior.amounts.keys() & form.amounts.keys():
+            if (prior.amounts[key] != form.amounts[key] or
+                    prior.tax_by_field.get(key) != form.tax_by_field.get(key)):
+                raise ValueError(f'{form.period} 已申报栏位 {key} 重复且金额或税种冲突。')
+        return replace(prior, amounts=prior.amounts | form.amounts,
+                       tax_by_field=prior.tax_by_field | form.tax_by_field, taxpayer=taxpayer)
+    if (form.source_layouts <= prior.source_layouts and form.amounts.items() <= prior.amounts.items()
+            and form.tax_by_field.items() <= prior.tax_by_field.items()):
+        return replace(prior, taxpayer=taxpayer)
+    return merge_returns(prior, form)
 
 
 class _ReturnExports:
@@ -582,6 +626,172 @@ def _sorted_archive_batch(name: str, records: Iterable[_Report]) -> list[_Report
     return ordered
 
 
+def _mixed_json(name: str, data: bytes) -> tuple[list[Ledger], list[Return]]:
+    # JSON exports are flat lists. Use complete column sets, not optional hints like 税种.
+    try:
+        rows = json.loads(data.decode('utf-8-sig'), parse_float=Decimal)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError('JSON 无法读取。') from exc
+    if isinstance(rows, dict) and {'lines', 'rule_digest'} <= rows.keys():
+        raise ValueError('此文件是 TaxCompiler-Agent 的申报草稿，请上传已申报表。')
+    if not isinstance(rows, list) or not 0 < len(rows) <= MAX_ROWS * MAX_BATCH_PERIODS:
+        raise ValueError('JSON 须提供有效的账表或已申报税表明细。')
+    ledger_columns, return_columns = set(LEDGER_COLUMNS), set(RETURN_COLUMNS)
+    kind = None
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('JSON 须提供明细记录。')
+        ledger, filed = ledger_columns <= row.keys(), return_columns <= row.keys()
+        if ledger == filed or (kind is not None and kind != ledger):
+            raise ValueError('JSON 缺少必填字段或报表类型不唯一。请分别导入账表和已申报税表。')
+        kind = ledger
+    if kind:
+        groups = _rows_by_period(name, rows, batch=True)
+        return [_parse_ledger_rows(name, p, group, native=False) for p, group in groups.items()], []
+    return [], _returns_from_records(name, rows, batch=True)
+
+
+def _custom_csv(name: str, data: bytes, rows: list[dict]) -> bytes:
+    """Export only other taxes from an exact single-sheet interchange table.
+
+    The standard reader has already validated periods, formulas and row limits. Recheck
+    the original headers/widths and copy the original text, without alias inference.
+    """
+    if Path(name).suffix.lower() not in ('.xlsx', '.xls', '.csv'):
+        raise ValueError('非内置税种须使用标准五列 Excel 或 CSV 明细。')
+    with _open_sheets(name, data) as (sheets, _):
+        if len(sheets) != 1:
+            raise ValueError('非内置税种请单独导出为一张标准明细表。')
+        sheet = sheets[0]
+        if Path(name).suffix.lower() == '.csv':
+            # The standard delimited reader pads rows; here even a missing amount
+            # column must remain distinguishable from an explicit empty amount.
+            raw = csv.reader(StringIO(sheet.text, newline=''), strict=True)
+        else:
+            if sheet.max_column not in (len(RETURN_COLUMNS), len(RETURN_COLUMNS) + 1):
+                raise ValueError('自定义明细不能包含额外列。')
+            raw = ([cell.value for cell in cells] for cells in sheet.iter_rows(max_col=sheet.max_column))
+        header = tuple(str(value).strip() for value in next(raw, ()))
+        if header not in (RETURN_COLUMNS, (*RETURN_COLUMNS, TAXPAYER_COLUMN)):
+            raise ValueError('请使用首行为期间、税种、栏位编码、栏位名称、申报金额的明细，可在末列加纳税人识别号。')
+        output = StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(header)
+        records = iter(rows)
+        for values in raw:
+            if not any(clean(value) for value in values):
+                continue
+            row = next(records, None)
+            if row is None or len(values) != len(header):
+                raise ValueError('自定义明细的列数或记录数不符。')
+            if row['税种'] in DUE_FIELDS:
+                continue
+            if row['栏位编码'] in FORM_BY_KEY:
+                raise ValueError('内置栏位编码与税种不符。')
+            if not all(clean(value) for value in values[:4]) or clean(values[1]) != row['税种']:
+                raise ValueError('自定义明细的期间、税种、栏位编码和名称须明确。')
+            writer.writerow([row['期间'], *values[1:]])
+        if next(records, None) is not None:
+            raise ValueError('自定义明细的记录数不符。')
+    result = output.getvalue().encode('utf-8')
+    if len(result) > MAX_FILE_BYTES:
+        raise ValueError('自定义明细转换后超过 10 MiB。')
+    return result
+
+
+def _identify_reports(name: str, data: bytes, label: str, auxiliary: list[str], *,
+                      mixed: bool = False, custom: list[tuple[str, bytes]] | None = None,
+                      ) -> tuple[list[Ledger], list[Return], str | None]:
+    if mixed and Path(name).suffix.lower() == '.json':
+        financial, filed = _mixed_json(name, data)
+        return financial, filed, None
+    try:
+        financial = _parse_financial_document(name, data, label, auxiliary, separate_sources=True)
+    except ReportTypeNotFound:
+        financial = []
+    else:
+        if not financial:
+            return [], [], None  # Recognized auxiliary reports only.
+    try:
+        rows = _records(name, data, ledger=False, batch=True)
+    except ReportTypeNotFound:
+        if not financial:
+            raise ValueError('未识别到科目余额表、利润表或已申报税表。') from None
+        return financial, [], None
+    fingerprint = None
+    if mixed:
+        # Only our official-layout parsers can produce extended detail codes.
+        for row in rows:
+            if row.get('_source_layout') not in OFFICIAL_LAYOUTS and row['税种'] in DUE_FIELDS:
+                if row['栏位编码'] not in FORM_BY_KEY:
+                    raise ValueError('已申报税表含未识别的内置栏位编码。')
+        if any(row['税种'] not in DUE_FIELDS for row in rows):
+            if custom is None:
+                raise ValueError('税表含非内置税种，请启用自定义明细导入。')
+            fingerprint = _declared_taxpayer(rows, native=True)
+            custom.append((label + '.tax.csv', _custom_csv(name, data, rows)))
+            rows = [row for row in rows if row['税种'] in DUE_FIELDS]
+    return financial, _returns_from_records(name, rows, batch=True), fingerprint
+
+
+def _mixed_files(files: Iterable[tuple[str, bytes]]) -> Iterator[tuple[str, str, bytes]]:
+    budget = _UploadBudget()
+    for name, data in files:
+        suffix = Path(name).suffix.lower()
+        if suffix == '.zip':
+            for path, contents in _archive_reports(name, data, mixed_budget=budget):
+                yield path.name, f'{name}/{path}', contents
+            continue
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError(f'{name} 超过 10 MiB。')
+        budget.add_reports(name, len(data))
+        if suffix == '.xlsx':
+            budget.add_workbook(name, _workbook_size(name, data))
+        yield name, name, data
+
+
+def parse_mixed_uploads(
+    files: Iterable[tuple[str, bytes]], *, notice: Callable[[str], object] | None = None,
+    custom: list[tuple[str, bytes]] | None = None,
+) -> tuple[list[Ledger], list[Return], list[tuple[str, bytes]]]:
+    """Classify loose and archived reports, preserving raw notes and optional .tax.csv files in input order."""
+    ledgers: dict[_LedgerKey, Ledger] = {}
+    forms: dict[str, Return] = {}
+    auxiliary, notes, custom_files = [], [], []
+    taxpayer = None
+    for name, label, data in _mixed_files(files):
+        if Path(name).suffix.lower() in _NOTE_SUFFIXES:
+            notes.append((label, data))
+            continue
+        if custom is not None and name.lower().endswith('.tax.csv'):
+            custom_files.append((label, data))
+            continue
+        try:
+            financial, filed, fingerprint = _identify_reports(
+                name, data, label, auxiliary, mixed=True, custom=custom_files if custom is not None else None,
+            )
+            taxpayer = same_taxpayer((taxpayer, fingerprint, *(item.taxpayer for item in financial + filed)))
+            for ledger in financial:
+                _add_ledger_export(ledgers, ledger, separate_sources=True)
+            for form in filed:
+                if any(field_tax(key) != tax or (not form.source_layouts and key not in FORM_BY_KEY)
+                       for key, tax in form.tax_by_field.items()):
+                    raise ValueError('已申报税表包含未识别的栏位或税种不一致。')
+                prior = forms.get(form.period)
+                forms[form.period] = merge_imported_return(prior, form) if prior else form
+        except ValueError as exc:
+            raise ValueError(f'{label}。{exc}') from exc
+    if not (ledgers or forms or notes or custom_files) and auxiliary:
+        _check_financial_exports(False, auxiliary, notice)
+    financial = sorted(ledgers.values(), key=lambda item: (item.period, item.source_kind))
+    filed = _sorted_archive_batch('上传资料', forms.values())
+    _sorted_archive_batch('上传资料', financial)
+    _notice_auxiliary(auxiliary, notice)
+    if custom is not None:
+        custom.extend(custom_files)
+    return financial, filed, notes
+
+
 def parse_history_bundle(
     name: str, data: bytes, *, notice: Callable[[str], object] | None = None,
 ) -> tuple[list[Ledger], list[Return]]:
@@ -593,19 +803,7 @@ def parse_history_bundle(
     auxiliary = []
     for path, contents in _archive_reports(name, data):
         try:
-            try:
-                financial = _parse_financial_document(path.name, contents, str(path), auxiliary, separate_sources=True)
-            except ReportTypeNotFound:
-                financial = []
-            else:
-                if not financial:
-                    continue
-            try:
-                filed = _parse_returns(path.name, contents, batch=True)
-            except ReportTypeNotFound:
-                filed = []
-            if not financial and not filed:
-                raise ValueError("未识别到科目余额表、利润表或已申报税表。")
+            financial, filed, _ = _identify_reports(path.name, contents, str(path), auxiliary)
             for ledger in financial:
                 _add_ledger_export(ledgers, ledger, separate_sources=True)
             for form in filed:

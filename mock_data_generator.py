@@ -132,9 +132,35 @@ def _quarter(index: int, period: str, balances: dict[str, Decimal]) -> tuple[lis
     return ledger, declarations
 
 
+def _opening_balances() -> dict[str, Decimal]:
+    return {"1002.01": Decimal(2000000), "1405.01": Decimal(1000000), "2202.01": Decimal(-3000000)}
+
+
+def automatic_example() -> bytes:
+    """Mixed example for a fresh local workspace. Never include the holdout return."""
+    from io import BytesIO
+    import json
+    from zipfile import ZipFile, ZIP_DEFLATED
+
+    balances = _opening_balances()
+    buffer = BytesIO()
+    custom = ['期间,税种,栏位编码,栏位名称,申报金额']
+    with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
+        for i, period in enumerate(PERIODS):
+            ledger, sheets = _quarter(i, period, balances)
+            archive.writestr(f'{period}_账表.json', json.dumps(ledger, ensure_ascii=False, default=str))
+            if period in TRAINING_PERIODS:
+                rows = [row for sheet in sheets.values() for row in sheet]
+                archive.writestr(f'{period}_申报.json', json.dumps(rows, ensure_ascii=False, default=str))
+                expenses = sum(MONTHLY_MISC_EXPENSE[i]) + 3 * MONTHLY_OFFICE_SUPPLIES
+                custom.append(f'{period},仿真费用附表,001,办公费发生额,{expenses:.2f}')
+        archive.writestr('费用附表.tax.csv', '\n'.join(custom).encode('utf-8-sig'))
+        archive.writestr('会计习惯.md', '服务等销售额 核对本季是否新增著作权转让业务。\n办公费发生额 核对报销单。')
+    return buffer.getvalue()
+
+
 def generate_mock_data(directory: Path = DEFAULT_MOCK_DIR) -> list[Path]:
-    balances = {"1002.01": Decimal(2000000), "1405.01": Decimal(1000000),
-                "2202.01": Decimal(-3000000)}
+    balances = _opening_balances()
     artifacts = []
     for index, period in enumerate(PERIODS):
         ledger, declarations = _quarter(index, period, balances)

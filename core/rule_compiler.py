@@ -24,7 +24,8 @@ from .schema import (
     STAMP_MAIN, STAMP_SETTLEMENT_FORM, STAMP_SETTLEMENT_LABELS,
     VAT_GENERAL_LEGACY, VAT_GENERAL_UNIFIED, VAT_INPUT_TRANSFER, VAT_PAYABLE, VAT_PREPAYMENT, VAT_SALES_LEGACY,
     VAT_OUTPUT_AUDIT, VAT_SMALL_UNIFIED, VAT_SPECIAL_INVOICE_INPUT, VAT_UNIFIED_SALES,
-    HistoricalCheck, Ledger, LedgerSnapshot, Return, Rule, RuleModel, RuleSet, account_matches, account_ref, filing_fields,
+    FieldSpec, HistoricalCheck, Ledger, LedgerSnapshot, Return, Rule, RuleModel, RuleSet, account_matches, account_ref,
+    filing_fields,
     form_ref, target_key,
     money, stamp_due_total, stamp_payable_formula, stamp_topics, unified_sales_components, unified_sales_rates,
     unified_sales_sum_formula,
@@ -157,6 +158,20 @@ def _candidate_payload(
     }
 
 
+def _offline_preference(spec: FieldSpec, matches: list[Candidate], notes: ReviewNotes,
+                        previous: tuple[str, str] | None) -> tuple[Candidate | None, str | None]:
+    """Choose only among already validated candidates, before model display limits."""
+    if previous:
+        return next((c for c in matches if c.formula == previous[1]), None), None
+    if len(matches) > 1 and not spec.form_sources and (habit := notes.account_habit(spec)):
+        ref, code = habit
+        direct = {account_ref(code, side) for side in spec.sides}
+        choices = [c for c in matches if c.formula in direct and c.sources == (c.formula,)]
+        if len(choices) == 1:
+            return choices[0], ref
+    return None, None
+
+
 def _offline_decisions(payload: list[dict]) -> dict[str, Decision]:
     decisions = {}
     for entry in payload:
@@ -176,6 +191,8 @@ def _offline_decisions(payload: list[dict]) -> dict[str, Decision]:
             evidence += "需核对相关申报口径、适用条件和原始业务资料。"
         if entry["candidate_count"] > 1:
             selection = '与旧公式一致的候选' if prior_id else '排序第一项'
+            if ref := entry.get('habit_ref'):
+                selection = f'本地会计习惯（{ref}）指定科目的唯一直接取数候选，仍需人工复核'
             evidence += f'存在多个通过数值检验的候选，当前采用{selection}。'
         decisions[entry["field"]] = Decision(
             field=entry["field"], candidate_id=candidate["id"], confidence=OFFLINE_CONFIDENCE,
@@ -469,11 +486,18 @@ def compile_rules(
         if spec.direct_account:
             matches = _unique_direct_match(matches)
         if matches:
+            habit_ref = None
+            if offline:
+                preferred, habit_ref = _offline_preference(spec, matches, notes, prior_rules.get(spec.key))
+                if preferred is not None:
+                    matches = [preferred, *(match for match in matches if match is not preferred)]
             candidates = {f"c{index}": candidate
                           for index, candidate in enumerate(matches[:MAX_PRESENTED_CANDIDATES], 1)}
             candidates_by_field[spec.key] = candidates
             ranked_formulas[spec.key] = [match.formula for match in matches[:MAX_RULE_ALTERNATIVES + 1]]
             entry = _candidate_payload(spec.key, candidates, labels, len(matches), source)
+            if habit_ref:
+                entry['habit_ref'] = habit_ref
             if spec.key in prior_rules:
                 period, old_formula = prior_rules[spec.key]
                 matched = next((key for key, c in candidates.items() if c.formula == old_formula), None)

@@ -21,6 +21,10 @@ from .taxpayer import filing_identity, same_taxpayer
 Rules = tuple[RuleSet, ...]
 
 
+class IncompleteHistory(ValueError):
+    """Missing evidence that a later import can complete."""
+
+
 def validate_rulebook(rules: Rules) -> None:
     if not 1 <= len(rules) <= len(DUE_FIELDS):
         raise ValueError("企业规则集的数量无效。")
@@ -223,7 +227,7 @@ def compile_company_rules(ledgers: list[Ledger], returns: list[Return], *, offli
             source_note = "同一税种的历史财务资料须统一使用科目余额表或利润表。" if len(available) > 1 else ""
             training_issues.append(f"{tax}缺少同类历史财务资料。{source_note}{' '.join(errors)}")
     if training_issues:
-        raise ValueError("历史资料待补齐。\n\n" + "\n\n".join(training_issues))
+        raise IncompleteHistory("历史资料待补齐。\n\n" + "\n\n".join(training_issues))
     if not groups:
         raise ValueError("历史申报表中找不到已支持的税种或应纳税额栏位。")
 

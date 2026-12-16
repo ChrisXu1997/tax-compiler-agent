@@ -649,7 +649,8 @@ def execute(
     if (booked := amounts.get("stamp_booked")) is not None and (due := amounts.get("stamp_goods_due")) is not None:
         if booked != due:
             alerts.append(Alert("STAMP_LEDGER_DIFF", f"印花税账载线索为 {booked:,.2f} 元，"
-                                f"买卖合同草稿为 {due:,.2f} 元，请核对凭证和缴款期间。"))
+                                f"买卖合同草稿为 {due:,.2f} 元，差额 {booked - due:,.2f} 元。"
+                                "请核对凭证和缴款期间。"))
     ratios = {}
     if incomplete_revenue:
         alerts.append(Alert("BURDEN_UNAVAILABLE", f"收入科目的月度资料不完整，税负率待核对。{incomplete_revenue}。"))
