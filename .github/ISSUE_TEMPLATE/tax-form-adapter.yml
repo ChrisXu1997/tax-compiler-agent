@@ -1,0 +1,38 @@
+name: 表样适配请求
+description: 申请新税种 / 新表式支持（无需编程）
+labels: [税表适配, enhancement]
+body:
+  - type: input
+    id: tax-type
+    attributes:
+      label: 税种
+      placeholder: 例如：房产税
+    validations:
+      required: true
+  - type: input
+    id: form-name
+    attributes:
+      label: 表单名称
+      placeholder: 例如：房产税纳税申报表
+  - type: textarea
+    id: fields
+    attributes:
+      label: 栏次结构
+      description: 栏次编号、名称与填写口径；金额栏请说明来源科目
+      placeholder: |
+        001 应纳房产税 = 从价计征房产原值 × (1-扣除比例) × 1.2%
+        ……
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 申报口径与频率
+      description: 申报频率（月 / 季 / 年）、优惠政策、常见填报陷阱
+  - type: checkboxes
+    id: data-safety
+    attributes:
+      label: 数据安全确认
+      options:
+        - label: 内容已脱敏，未包含真实企业数据、纳税人识别号或密钥
+          required: true

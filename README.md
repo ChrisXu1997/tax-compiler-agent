@@ -1,10 +1,16 @@
 # TaxCompiler-Agent · 企业申报工作台
 
-把已申报税表、同期账表、会计笔记和本期账表一起导入，生成 **Excel 税表草稿、复核底稿和模型审阅记录**。下期只需补充新资料。工作台面向单个企业、单台电脑使用，最终申报由财务人员复核后自行提交。
+[![GitHub Release](https://img.shields.io/github/v/release/ChrisXu1997/tax-compiler-agent)](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest)
+[![License](https://img.shields.io/github/license/ChrisXu1997/tax-compiler-agent)](LICENSE)
+[![CI](https://github.com/ChrisXu1997/tax-compiler-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ChrisXu1997/tax-compiler-agent/actions/workflows/ci.yml)
 
-**[下载 Windows 64 位解压版](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest/download/TaxCompiler-Windows-x64.zip)** · [版本说明与 SHA-256](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest) · [账表格式](docs/REFERENCE.md#支持的输入) · [支持的正式表式](docs/REFERENCE.md#正式表单覆盖)
+把已申报税表、同期账表、会计笔记和本期账表一起导入，生成 **Excel 税表草稿、复核底稿和模型审阅记录**。下期只需补充新资料。工作台面向单个企业、单台电脑使用，最终申报由财务人员复核后自行提交。本项目以 Apache-2.0 协议开源，欢迎[参与贡献](CONTRIBUTING.md)。
+
+**[下载 Windows 64 位解压版](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest/download/TaxCompiler-Windows-x64.zip)** · [版本说明与 SHA-256](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest) · [账表格式](docs/REFERENCE.md#支持的输入) · [支持的正式表式](docs/REFERENCE.md#正式表单覆盖) · [路线图](ROADMAP.md) · [参与贡献](CONTRIBUTING.md) · [社区讨论](https://github.com/ChrisXu1997/tax-compiler-agent/discussions)
 
 运行包自带 Python 和依赖。**出表需要企业获准使用的模型服务、模型名称和 API Key**，密钥由使用方提供。原始文件留在电脑上，模型服务会收到候选公式、栏位、科目名称、历史期间和回测摘要。请先确认企业的数据外发要求。
+
+想在导入真实资料前先体验流程，可下载[合成数据体验包](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest/download/TaxCompiler-Demo-Data.zip)，配合解压版直接走一次「导入并生成草稿」。体验同样会调用你配置的模型服务并产生少量费用。
 
 ## Windows 首次使用
 
@@ -82,6 +88,22 @@ OPENAI_API_KEY=填写企业密钥
 | 资料已保存但没有草稿 | 核对至少 4 期历史与账表是否配对，以及本期是否已导入实报。缺少可验证候选的税种会暂停 |
 | 部分金额为空 | 查看底稿中的来源、预警和候选歧义。检查本期科目、账表口径及政策是否变化，勿直接补零 |
 | 更换电脑后历史为空 | 停止服务，核对 `data/workspaces` 是否完整恢复，以及 `TAX_COMPANY` 名称是否一致 |
+
+## 参与贡献
+
+项目以开源方式维护，欢迎三类角色参与，详见[贡献指南](CONTRIBUTING.md)。
+
+- **会计与税务人员（无需编程）**　通过[表样适配请求](https://github.com/ChrisXu1997/tax-compiler-agent/issues/new?template=tax-form-adapter.yml)分享税种栏次、申报口径和企业实际场景，或[提交问题](https://github.com/ChrisXu1997/tax-compiler-agent/issues/new/choose)。一线业务经验是本项目最重要的输入。
+- **开发者**　领取带 `good first issue` / `help wanted` 标签的[任务](https://github.com/ChrisXu1997/tax-compiler-agent/issues)，或按[路线图](ROADMAP.md)认领方向，按贡献指南的测试要求提交 PR。
+- **企业用户**　在独立目录用本企业历史数据验收，把对照结果与改进建议反馈到[讨论区](https://github.com/ChrisXu1997/tax-compiler-agent/discussions)。
+
+公开渠道请勿粘贴真实企业账表、纳税人识别号或密钥；举例请使用[合成体验数据包](https://github.com/ChrisXu1997/tax-compiler-agent/releases/latest/download/TaxCompiler-Demo-Data.zip)或脱敏样例。交流规范见[行为准则](CODE_OF_CONDUCT.md)。
+
+## 开源协议
+
+本项目以 [Apache-2.0](LICENSE) 协议开源：允许商业使用、修改与分发，需保留版权与许可声明。提交到本仓库的贡献默认按同一协议授权，协议本身不提供任何担保。
+
+程序输出均为待复核草稿，不构成税务意见，请由财务人员结合企业实际与最新政策复核。
 
 ## 源码部署
 

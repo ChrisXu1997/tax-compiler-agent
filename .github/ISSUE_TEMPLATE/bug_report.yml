@@ -1,0 +1,43 @@
+name: 问题反馈
+description: 报告使用中遇到的 bug
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象描述
+      description: 发生了什么？与你的预期差在哪里？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开工作台，导入……
+        2. 点击……
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错信息 / 界面提示
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 发行包版本号或 commit
+      placeholder: v1.0.0
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      placeholder: Windows 11 / Python 3.12 / 模型服务名称
+  - type: checkboxes
+    id: data-safety
+    attributes:
+      label: 数据安全确认
+      options:
+        - label: 内容已脱敏，未包含真实企业数据、纳税人识别号或密钥
+          required: true

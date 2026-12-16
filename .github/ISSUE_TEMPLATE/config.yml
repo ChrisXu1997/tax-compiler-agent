@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用提问与经验交流
+    url: https://github.com/ChrisXu1997/tax-compiler-agent/discussions
+    about: 提问请到讨论区，先搜索已有话题
+  - name: 安全漏洞
+    url: https://github.com/ChrisXu1997/tax-compiler-agent/security/advisories/new
+    about: 漏洞请私下报告，勿开公开 issue

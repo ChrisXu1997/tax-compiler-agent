@@ -15,11 +15,16 @@ private/
 *.xlsx
 *.pdf
 *.md
-*.txt
 !README.md
 !requirements.txt
 !core/templates/vat_main_2027.xlsx
 !tests/fixtures/**/*.pdf
-
 !docs/REFERENCE.md
 runtime/
+
+# 仓库社区文件
+!CONTRIBUTING.md
+!ROADMAP.md
+!SECURITY.md
+!CODE_OF_CONDUCT.md
+!.github/PULL_REQUEST_TEMPLATE.md
