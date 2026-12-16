@@ -109,6 +109,18 @@ class HeaderMappingTest(unittest.TestCase):
                 draft['mapping'] = MAPPING.copy()
                 self.hm.confirm_mapping('a.csv', source, draft, approved=True)
 
+    def test_comparative_amounts_rejected_in_suggestions_and_confirmation(self):
+        for label in ('去年借方发生额', '去 年 同 期 借方', '前一月借方', '上个季度借方', '同期借方',
+                      '历史借发生', 'Previous Debit', 'Last Year Debit', 'PY Debit', '借方同比'):
+            data = SOURCE.decode().replace('借发生', label).encode()
+            with self.subTest(label=label):
+                draft = self.hm.suggest_mapping('a.csv', data)
+                draft['mapping'] = MAPPING.copy()
+                with self.assertRaisesRegex(ValueError, '期间口径'):
+                    self.hm.confirm_mapping('a.csv', data, draft, approved=True)
+                with self.assertRaisesRegex(ValueError, '期间口径'):
+                    self.hm.suggest_mapping('a.csv', data, client=fake_client(json.dumps(MAPPING)), model='fake')
+
     def test_movement_cadence_and_currency_preserved(self):
         for label, replacement in [('贷发生', '本季贷方发生额'), ('贷发生', '贷发生(万元)'),
                                    ('备注', 'Currency'), ('备注', '单位')]:
