@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_address
+import json
 import logging
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import httpx
 from openai import APIConnectionError, APIStatusError, OpenAI
 
 from . import rule_compiler
+from .prompts import PROPOSAL_PROMPT, PROPOSAL_RESPONSE_FORMAT
+from .proposal_types import Proposal, Proposals
 from .rule_compiler import Decision
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -75,7 +78,15 @@ def _failure_message(error: Exception) -> str:
                 '服务额度及严格 JSON Schema 支持。')
     if isinstance(cause, (APIConnectionError, httpx.TransportError)):
         return '无法连接模型服务或请求超时，请检查服务地址与网络。'
-    return '模型请求失败或结构化响应无效，请核对模型配置、JSON Schema 支持及返回的候选编号。'
+    return '模型请求失败或结构化响应无效，请核对模型配置、JSON Schema 支持及返回的栏位与来源。'
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    # A repeated JSON key would silently replace an earlier field or term value.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
 
 
 @dataclass(frozen=True)
@@ -120,6 +131,64 @@ class ModelService:
             'Authorization': f'Bearer {self.api_key}',
         })
 
+    @contextmanager
+    def _client(self):
+        timeout = httpx.Timeout(rule_compiler.MODEL_TIMEOUT, connect=5.0)
+        # Do not let ambient proxies or redirects reroute private ledger data.
+        with _private_request(), httpx.Client(
+            timeout=timeout, trust_env=False, follow_redirects=False,
+            event_hooks={'request': [self._explicit_headers]},
+        ) as http:
+            with OpenAI(api_key=self.api_key, base_url=self.base_url,
+                        timeout=timeout, max_retries=1, http_client=http) as client:
+                yield client
+
+    def propose(self, payload: list[dict]) -> dict[str, Proposal]:
+        """Request one pre-batched set of ledger rules, scoped to each field's catalog."""
+        if not payload:
+            return {}
+        try:
+            content = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            if (len(payload) > 8 or len(content.encode('utf-8')) > 24000 or
+                    self.api_key in content or self.api_key in self.model):
+                raise ValueError
+            allowed = {}
+            for entry in payload:
+                name = entry['field']
+                if not isinstance(name, str) or not name.strip() or name in allowed:
+                    raise ValueError
+                allowed[name] = set()
+                for account in entry['accounts']:
+                    code, sides = account['code'], account['sides']
+                    if (not isinstance(code, str) or not code.strip() or not isinstance(sides, list) or
+                            any(side not in ('debit', 'credit') for side in sides)):
+                        raise ValueError
+                    allowed[name].update((code, side) for side in sides)
+
+            with self._client() as client:
+                response = client.chat.completions.create(
+                    model=self.model, temperature=0.0, response_format=PROPOSAL_RESPONSE_FORMAT,
+                    messages=[{'role': 'system', 'content': PROPOSAL_PROMPT},
+                              {'role': 'user', 'content': content}],
+                )
+            choice, = response.choices
+            if choice.finish_reason != 'stop' or choice.message.refusal or not choice.message.content:
+                raise ValueError
+            body = json.loads(choice.message.content, object_pairs_hook=_unique_object)
+            parsed = Proposals.model_validate(body, strict=True)
+            result = {row.field: row for row in parsed.proposals}
+            if len(result) != len(parsed.proposals) or result.keys() != allowed.keys():
+                raise ValueError
+            for name, row in result.items():
+                if (self.api_key in row.explanation or
+                        any((term.code, term.side) not in allowed[name] or
+                            (term.weight is not None and self.api_key in term.weight) for term in row.terms)):
+                    raise ValueError
+            return result
+        except Exception as exc:
+            message = _failure_message(exc)
+        raise ValueError(message)
+
     def review(self, payload: list[dict]) -> dict[str, Decision]:
         """Validate each selection against its own submitted candidates, allowing abstention."""
         if not payload:
@@ -133,16 +202,8 @@ class ModelService:
                         any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids)):
                     raise ValueError
                 allowed[name] = set(ids)
-            timeout = httpx.Timeout(rule_compiler.MODEL_TIMEOUT, connect=5.0)
-            # Explicit transport prevents proxy environment variables or redirects from
-            # silently routing an intended local review to another service.
-            with _private_request(), httpx.Client(
-                timeout=timeout, trust_env=False, follow_redirects=False,
-                event_hooks={'request': [self._explicit_headers]},
-            ) as http:
-                with OpenAI(api_key=self.api_key, base_url=self.base_url,
-                            timeout=timeout, max_retries=1, http_client=http) as client:
-                    decisions = rule_compiler._review_all(payload, client, self.model)
+            with self._client() as client:
+                decisions = rule_compiler._review_all(payload, client, self.model)
             if decisions.keys() != allowed.keys():
                 raise ValueError
             for name, decision in decisions.items():

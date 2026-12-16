@@ -7,7 +7,7 @@ from hashlib import sha256
 import re
 from typing import Literal
 
-from .formula import Formula, rate_formula
+from .formula import Formula, weighted_formula
 from .official_forms import LEGACY_MAX_YEAR, LEGACY_SALES_UNIFIED_RATES
 from .schema import (
     DUE_FIELDS, FIT_TOLERANCE, FORM_BY_KEY, LEDGER_SOURCE, MATCH_LIMIT_SUFFIX, STAMP, STAMP_GOODS, STAMP_RENT,
@@ -16,7 +16,7 @@ from .schema import (
     VAT_SMALL_LEGACY, VAT_SMALL_THRESHOLD_LABEL, VAT_SMALL_THRESHOLD_SALES, VAT_SMALL_UNIFIED,
     PROFIT_REVENUE, PROFIT_SOURCE, VAT, VAT_PAYABLE, VAT_PREPAYMENT, VAT_SPECIAL_INVOICE_INPUT, VAT_UNIFIED_SALES,
     Ledger, RuleSet, SmallMode, account_matches, account_ref, form_ref, is_stamp_purchase_basis, legacy_sales_has_other_scope,
-    legacy_sales_match, money, stamp_due_total, unified_sales_match,
+    accepts_company_formula, legacy_sales_match, money, parse_amount, stamp_due_total, unified_sales_match,
 )
 from .risk_review import BLOCK, CHECK, HIGH, NOTICE, Finding, compare_field, uncovered
 from .small_vat import SmallAmounts, forecast_small, policy_explanation
@@ -164,6 +164,15 @@ def validate_formulas(ruleset: RuleSet) -> dict[str, CheckedFormulas]:
                 allowed.update(account_ref(code, "debit") for code, name in ruleset.account_catalog.items()
                                if is_stamp_purchase_basis(code, name))
         try:
+            if rule.company_weights is not None:
+                refs = {account_ref(code, side) for code in ruleset.account_catalog for side in ('debit', 'credit')}
+                if (ruleset.ledger_source != LEDGER_SOURCE or not accepts_company_formula(spec)
+                        or not rule.company_weights.keys() <= refs or rule.loo_max_error != 0
+                        or any(c.expected != c.calculated for c in rule.backtest)
+                        or len({c.expected for c in rule.backtest}) < 2
+                        or weighted_formula(rule.company_weights) != rule.formula):
+                    raise ValueError('企业取数公式、来源或历史验证记录不一致。')
+                allowed.update(rule.company_weights)
             if spec.direct_account and rule.formula not in allowed:
                 raise ValueError("此栏位须引用经验证的专用科目发生额。")
             if spec.key == VAT_CARRY_KEYS["input"] and all(check.expected == 0 for check in rule.backtest):
@@ -178,10 +187,6 @@ def validate_formulas(ruleset: RuleSet) -> dict[str, CheckedFormulas]:
                 _, relief, paid = spec.form_sources
                 if rules[relief].formula == rules[paid].formula:
                     raise ValueError("印花税减免与已缴金额须分别有独立的科目来源。")
-            if rule.tax_rate is not None:
-                source = form_ref(spec.form_sources[0])
-                if rule.formula != rate_formula(source, rule.tax_rate):
-                    raise ValueError("税率与公式不一致。")
             alternatives = tuple(Formula.parse(value, allowed) for value in rule.alternatives or ())
             if spec.form_sources and any(set(item.inputs) != set(formula.inputs) for item in alternatives):
                 raise ValueError("备选公式缺少表单依赖栏位。")
@@ -239,6 +244,9 @@ def calculate_lines(
     values = {account_ref(account.code, side): getattr(account, side)
               for account in ledger.accounts.values() if account.code not in ledger.incomplete_accounts
               for side in ("debit", "credit")}
+    renamed = {account_ref(code, side) for code, account in ledger.accounts.items()
+               if code in ruleset.account_catalog and account.name != ruleset.account_catalog[code]
+               for side in ('debit', 'credit')}
     purchase_reversals = {account_ref(code, "debit") for code, account in ledger.accounts.items()
                           if is_stamp_purchase_basis(code, ruleset.account_catalog.get(code, ""))
                           and (account.credit or account.debit < 0)}
@@ -256,7 +264,10 @@ def calculate_lines(
         candidates = ()
         issue = None
         try:
-            amount = money(formula.calculate(values))
+            if rule.company_weights and renamed.intersection(formula.inputs):
+                raise ValueError('企业取数科目已改名，请核对口径后再计算。')
+            result = money(formula.calculate(values))
+            amount = parse_amount(result) if rule.company_weights else result
         except ValueError as exc:
             missing = [item.label for item in sources if item.amount is None]
             status = f"无法计算，缺少输入 {'、'.join(missing)}。" if missing else str(exc)

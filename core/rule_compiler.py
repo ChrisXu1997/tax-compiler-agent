@@ -12,6 +12,7 @@ from openai import APIConnectionError, APIStatusError, OpenAI, OpenAIError
 from pydantic import Field, ValidationError
 
 from .data_io import MAX_FILE_BYTES, atomic_write, read_path
+from .formula import rate_formula
 from .math_matcher import (
     MAX_PRESENTED_CANDIDATES, Candidate, CandidateSearchLimit, find_candidates, pair_history,
 )
@@ -20,12 +21,12 @@ from .review_notes import ReviewNotes
 from .schema import (
     BURDEN_THRESHOLD, DUE_FIELDS, FIT_TOLERANCE, FORM_BY_KEY, SCHEMA_VERSION,
     GENERAL_LAYOUTS, GENERAL_MAIN_LAYOUTS, MATCH_LIMIT_SUFFIX, MAX_RULE_ALTERNATIVES, REVENUE_PREFIXES, SMALL_LAYOUTS,
-    STAMP, STAMP_RENT,
+    STAMP, STAMP_GOODS, STAMP_RENT,
     STAMP_MAIN, STAMP_SETTLEMENT_FORM, STAMP_SETTLEMENT_LABELS,
     VAT_GENERAL_LEGACY, VAT_GENERAL_UNIFIED, VAT_INPUT_TRANSFER, VAT_PAYABLE, VAT_PREPAYMENT, VAT_SALES_LEGACY,
     VAT_OUTPUT_AUDIT, VAT_SMALL_UNIFIED, VAT_SPECIAL_INVOICE_INPUT, VAT_UNIFIED_SALES,
     FieldSpec, HistoricalCheck, Ledger, LedgerSnapshot, Return, Rule, RuleModel, RuleSet, account_matches, account_ref,
-    filing_fields,
+    accepts_company_formula, filing_fields,
     form_ref, target_key,
     money, stamp_due_total, stamp_payable_formula, stamp_topics, unified_sales_components, unified_sales_rates,
     unified_sales_sum_formula,
@@ -366,6 +367,7 @@ def compile_rules(
     snapshots: dict[str, Decimal] | None = None,
     cumulative: dict[str, LedgerSnapshot] | None = None,
     previous: tuple[RuleSet, ...] = (), notes: ReviewNotes = ReviewNotes(), share_notes: bool = False,
+    discovery=None,
 ) -> RuleSet:
     if share_notes and (offline or not notes.lines):
         raise ValueError('向模型提供笔记片段须使用模型语义编译，并提供可学习的历史笔记。')
@@ -442,6 +444,13 @@ def compile_rules(
             tax = FORM_BY_KEY[rule.field].tax
             if tax in taxes and (tax == STAMP or prior.small_vat_mode == small_mode):
                 prior_rules[rule.field] = (prior.periods[-1], rule.formula)
+    # The model reads the actual chart before any prefix-based candidate search.
+    proposals = {}
+    if discovery is not None:
+        eligible = [spec for spec in form if accepts_company_formula(spec)
+                    and all(spec.key in row.amounts for _, row in history)]
+        targets = {s.key: tuple(row.amounts[s.key] for _, row in history) for s in eligible}
+        proposals = discovery.discover(eligible, [book for book, _ in history], targets)
     note_refs = {}
     candidates_by_field = {}
     ranked_formulas = {}
@@ -453,6 +462,9 @@ def compile_rules(
         set().union(*(tax_refs_with_opposite_activity(ledger) for ledger, _ in history)) if prepayment else set()
     )
     for spec in form:
+        learned = proposals.get(spec.key)
+        if discovery is not None and (spec.tax, spec.key) in discovery.blocked:
+            continue
         if has_carry and closing is None and spec.key in {"vat_input_tax", "vat_due"}:
             continue
         if spec.key == STAMP_RENT.base and any(item.amounts.get(spec.key, 0) < 0 for item in filed):
@@ -474,7 +486,16 @@ def compile_rules(
                 matches, labels = find_candidates(spec, history)
         except CandidateSearchLimit:
             match_limits.add(spec.key + MATCH_LIMIT_SUFFIX)
-            continue
+            if not learned:
+                continue
+            matches, labels = [], {}
+        if learned:
+            checks = tuple(HistoricalCheck(period=book.period, expected=row.amounts[spec.key],
+                                           calculated=learned.apply(book)) for book, row in history)
+            primary = Candidate(learned.formula, learned.expression.inputs, Decimal(1), checks, Decimal(0))
+            matches = [primary, *(m for m in matches if m.formula != primary.formula and not m.loo_error
+                                   and all(c.expected == c.calculated for c in m.checks))]
+            labels.update(learned.labels)
         if spec.key in VAT_ACTIVITY_KEYS:
             matches = [match for match in matches if match.sources]
         if spec == VAT_SPECIAL_INVOICE_INPUT or (spec.key in stamp_settlement and spec.direct_account):
@@ -498,6 +519,9 @@ def compile_rules(
             candidates_by_field[spec.key] = candidates
             ranked_formulas[spec.key] = [match.formula for match in matches[:MAX_RULE_ALTERNATIVES + 1]]
             entry = _candidate_payload(spec.key, candidates, labels, len(matches), source)
+            if learned:
+                entry['company_proposal'] = next((key for key, c in candidates.items()
+                                                   if c.formula == learned.formula), None)
             if habit_ref:
                 entry['habit_ref'] = habit_ref
             if spec.key in prior_rules:
@@ -555,8 +579,16 @@ def compile_rules(
             ):
                 continue
         confidence = min(decision.confidence, AMBIGUOUS_CONFIDENCE) if counts[spec.key] > 1 else decision.confidence
+        learned = proposals.get(spec.key)
+        if learned and learned.formula != candidate.formula:
+            discovery.notices.append(f'{spec.label} 提取与复核意见冲突，已留空。')
+            continue
+        if learned:
+            discovery.confirm(learned)
+            explanation = (f'{learned.record.status}。{learned.explanation} 复核意见：{explanation}')[:600]
         rules[spec.key] = Rule(
             field=spec.key, formula=candidate.formula,
+            company_weights=learned.record.weights if learned else None,
             tax_rate=candidate.coefficient if spec.tax_rate else None,
             confidence=confidence, explanation=explanation, candidate_count=counts[spec.key],
             loo_max_error=candidate.loo_error, backtest=list(candidate.checks),
@@ -635,6 +667,29 @@ def load_rules(path: Path) -> RuleSet:
     return parse_rules(read_path(path))
 
 
+def _upgrade_stamp_rate(ruleset: RuleSet) -> None:
+    """Accept an old rounded slope only when both formulas reproduce every filed cent."""
+    if any('company_weights' in rule.model_fields_set for rule in ruleset.rules):
+        return
+    by_field = {rule.field: rule for rule in ruleset.rules}
+    due, base = by_field.get(STAMP_GOODS.due), by_field.get(STAMP_GOODS.base)
+    if not due or not base or due.tax_rate is None or due.tax_rate == STAMP_GOODS.rate:
+        return
+    source = form_ref(STAMP_GOODS.base)
+    if (not 0 < due.tax_rate <= 1 or due.candidate_count != 1 or due.loo_max_error > FIT_TOLERANCE
+            or due.formula != rate_formula(source, due.tax_rate) or len(base.backtest) != len(due.backtest)):
+        return  # Normal structure validation below will reject this rule.
+    for basis, charged in zip(base.backtest, due.backtest):
+        if (basis.period != charged.period or basis.expected != basis.calculated or basis.expected < 0
+                or charged.expected != charged.calculated or money(basis.expected * due.tax_rate) != charged.expected
+                or money(basis.expected * STAMP_GOODS.rate) != charged.expected):
+            return
+    due.tax_rate = STAMP_GOODS.rate
+    due.formula = rate_formula(source, STAMP_GOODS.rate)
+    due.loo_max_error = Decimal(0)
+    due.explanation = ('旧版拟合税率已按 0.03% 逐期核对后更新。' + due.explanation)[:600]
+
+
 def parse_rules(data: bytes) -> RuleSet:
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("规则文件大小超过 10 MiB。")
@@ -642,5 +697,6 @@ def parse_rules(data: bytes) -> RuleSet:
         ruleset = RuleSet.model_validate_json(data)
     except ValidationError as exc:
         raise ValueError("rules.json 文件格式不符合规则结构。") from exc
+    _upgrade_stamp_rate(ruleset)
     validate_formulas(ruleset)
     return ruleset

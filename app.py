@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime
 from html import escape
 from io import BytesIO
+import json
 import os
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -96,6 +97,25 @@ def _connection(company):
     return None
 
 
+def _mapping_records(result: Generation) -> tuple:
+    """本代取数映射：优先 Generation.mappings，旧结构回退 receipt.mappings。"""
+    records = getattr(result, 'mappings', None)
+    if records is None and result.receipt is not None:
+        records = getattr(result.receipt, 'mappings', None)
+    return tuple(records or ())
+
+
+def _trial_records(result: Generation) -> tuple:
+    """未验证试算：仅展示核对，不进入草稿与下载。"""
+    return tuple(getattr(result, 'trials', None) or ())
+
+
+def _period_span(periods) -> str:
+    if not periods:
+        return '—'
+    return f'{periods[0]}–{periods[-1]}（{len(periods)}期）'
+
+
 def _all_reports(result: Generation) -> bytes:
     buffer = BytesIO()
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
@@ -106,6 +126,11 @@ def _all_reports(result: Generation) -> bytes:
             archive.writestr(stem + '_review.md', render_workpaper(draft, item.rules))
         for name, data in result.custom.items():
             archive.writestr(name, data)
+        mappings = _mapping_records(result)
+        if mappings:
+            archive.writestr('企业取数配置.json', json.dumps(
+                {'mappings': [record.model_dump(mode='json') for record in mappings]},
+                ensure_ascii=False, indent=2))
         if result.run.notices:
             archive.writestr('复核提醒.txt', '\n'.join(result.run.notices))
         if result.receipt:
@@ -129,7 +154,7 @@ def _submit(home, service, summary):
     epoch = st.session_state.get('epoch', 0)
     with st.container(border=True, key='intake'):
         st.header('申报资料')
-        st.caption('首次导入至少 4 期已申报税表、同期账表和本期账表。后续只需补充新增资料。')
+        st.caption('提供至少 4 期实报及同期账表，再加本期账表，即可学习企业取数规则。只有科目余额表时，可先单独试算，结果未经实报验证。')
         files = st.file_uploader('选择本企业资料', accept_multiple_files=True, key=f'inbox_{epoch}',
                                  label_visibility='collapsed',
                                  type=['xlsx', 'xls', 'csv', 'tsv', 'json', 'zip', 'pdf', 'txt', 'md'])
@@ -137,16 +162,19 @@ def _submit(home, service, summary):
             st.write('账表使用科目余额表或单体利润表。增值税、印花税支持已适配的报表版式。PDF 须有文字层。')
             st.write('其他税种使用 Excel 或 CSV，按顺序提供期间、税种、栏位编码、栏位名称、申报金额，可追加纳税人识别号。')
             st.write('会计习惯请用 UTF-8 文本，每行一条。请先移除个人信息。请勿上传草稿或复核底稿作为已申报数据。')
+            st.write('模型按科目名称、层级、借贷方向、栏位与变化趋势提议取数。历史回测不符时可修正一次，复核时还会发送候选公式、历史期间、差额摘要。')
+            st.write('例如可在笔记中注明“买卖合同计税依据按采购借方和合同收入贷方分摊”。已知比例可写明，未知比例由本机用实报验证。')
         share = st.checkbox('允许模型读取本次命中的笔记片段', key=f'share_{epoch}',
                             help='片段经过基础遮盖，仍可能包含企业信息。默认仅在本机检索。')
-        st.caption('提交后，模型将收到候选公式、科目名称、栏位和回测摘要。原始文件留在本机。金额由本地计算，生成结果须人工复核。')
+        st.caption('模型会收到科目编码、名称、方向、栏位、趋势、候选公式与回测摘要。原始文件和账表明细金额留在本机。'
+                   '笔记片段需单独勾选共享。请先脱敏，生成结果须人工复核。')
         if not service:
             st.warning('请在侧栏配置模型服务，再提交企业资料。')
         label = '导入并生成草稿' if files or not summary.revision else '使用已存资料重新生成'
         if st.button(label, type='primary', key='generate', disabled=not service or not (files or summary.revision)):
             st.session_state.pop('result', None)
             try:
-                with st.spinner('正在配对历史资料、回测规则并提交模型审阅…'):
+                with st.spinner('正在提取企业取数规则、逐期核对实报并提交模型复核…'):
                     result = generate_reviewed(home, [(f.name, f.getvalue()) for f in files], service,
                                                share_notes=share, expected=summary.revision)
             except ValueError as exc:
@@ -189,6 +217,8 @@ def _feedback(home, result, draft, suffix):
 
 def _results(home, result):
     when, model, shared = st.session_state.stamp
+    mappings = _mapping_records(result)
+    trials = _trial_records(result)
     st.header('申报复核')
     if result.reviewed:
         st.caption(f'{when}  ·  {model} 已审阅 {result.reviewed} 个候选栏位  ·  笔记片段共享{"已开启" if shared else "已关闭"}')
@@ -196,13 +226,14 @@ def _results(home, result):
         st.info('资料已保存。本次尚无可提交模型审阅的候选栏位。')
     for message in result.run.notices:
         st.text(message)
-    if not result.run.drafts and not result.custom:
+    if not result.run.drafts and not result.custom and not mappings and not trials:
         st.info('暂无可生成的草稿。请核对历史完整性，并补充未申报期间的账表。')
         return
     if st.session_state.pop('saved', False):
         st.success('复核意见已保存。草稿金额保持不变。')
-    st.download_button('下载全部草稿与复核资料', _all_reports(result), '申报复核资料.zip',
-                       mime='application/zip', on_click='ignore', type='primary')
+    if result.run.drafts or result.custom or mappings:
+        st.download_button('下载全部草稿与复核资料', _all_reports(result), '申报复核资料.zip',
+                           mime='application/zip', on_click='ignore', type='primary')
     if result.feedback:
         with st.expander('本企业复核记录'):
             st.text(''.join(result.feedback))
@@ -229,11 +260,31 @@ def _results(home, result):
                         value = f'{source.amount:,.2f} 元' if source.amount is not None else '缺失'
                         st.text(f'{source.ref} · {source.label} · {value}')
             _feedback(home, result, draft, str(index))
+    if mappings:
+        with st.expander(f'企业取数配置 · {len(mappings)} 项'):
+            st.caption('经历史回测验证的取数公式与科目映射。导出件不含税号与原始金额。')
+            st.dataframe([{'税种': m.tax, '申报栏位': m.label, '取数公式': m.formula, '状态': m.status,
+                           '回放期间': _period_span(m.periods),
+                           '来源科目': '；'.join(f'{ref} {label}' for ref, label in m.sources.items())}
+                          for m in mappings], hide_index=True)
+            for m in mappings:
+                with st.expander(f'取数依据 · {m.label}'):
+                    for ref, label in m.sources.items():
+                        weight = m.weights.get(ref)
+                        st.text(f'{ref}  ·  {label}  ·  权重 {weight if weight is not None else "未加权"}')
+                    st.text(m.explanation)
     if result.custom:
         st.subheader('通用税表')
         st.caption('请在工作簿内核对逐期回测结果、模型意见和待补栏位。')
         for name, data in result.custom.items():
             st.download_button('下载 ' + name, data, name, key='custom_' + name, on_click='ignore')
+    if trials:
+        st.subheader('未验证试算')
+        st.caption('以下试算未经历史回测验证，仅供人工核对公式是否合理。试算不计入正式草稿，也不可下载。')
+        st.dataframe([{'税种': t.tax, '申报栏位': t.label, '试算公式': t.formula,
+                       '试算金额（元）': f'{t.amount:,.2f}' if t.amount is not None else '待补核',
+                       '期间': t.period, '状态': t.status}
+                      for t in trials], hide_index=True)
 
 
 def main():

@@ -1,10 +1,11 @@
 """Locally computed custom tax drafts with optional semantic review of verified candidates."""
 from collections.abc import Callable
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from io import BytesIO, StringIO
 import re
+from typing import TYPE_CHECKING
 
 from openpyxl import Workbook
 from openpyxl.cell import Cell
@@ -14,12 +15,16 @@ from openpyxl.utils import get_column_letter
 from .data_io import MAX_FILE_BYTES, MAX_NAME
 from .excel_import import MAX_ROWS
 from .filing_workflow import _ledger_index, _matching_ledger, quarter_for_month
+from .formula import rate_formula
 from .periods import row_period
 from .review_notes import IDENTIFIERS, ReviewNotes
 from .rule_compiler import Decision
 from .schema import (DUE_FIELDS, FORM_BY_KEY, FieldSpec, LEDGER_SOURCE, Ledger, MAX_HISTORY, MIN_HISTORY,
                      MONEY_LIMIT, PERIOD_PATTERN, account_ref, money, parse_amount)
 from .taxpayer import TAXPAYER_COLUMN, same_taxpayer, taxpayer_fingerprint
+
+if TYPE_CHECKING:
+    from .discovery import Learned
 
 
 _COLUMNS = ('期间', '税种', '栏位编码', '栏位名称', '申报金额')
@@ -191,14 +196,29 @@ class _Rule:
     reason: str
     source: _Source | None = None
     rate: Decimal | None = None
+    learned: 'Learned | None' = None
+    backtest: tuple[Decimal, ...] = ()
+
+    @property
+    def source_labels(self):
+        if self.learned:
+            return list(self.learned.labels.values())
+        return [self.source.label] if self.source else []
 
     @property
     def formula(self):
+        if self.learned:
+            return re.sub(r'\b\w+\b', lambda m: self.learned.labels.get(m[0], m[0]), self.learned.formula)
         if not self.source:
             return None
         return self.source.label + ('' if self.rate == 1 else f' × {self.rate:f}')
 
     def apply(self, book: Ledger) -> tuple[Decimal | None, str]:
+        if self.learned:
+            try:
+                return parse_amount(self.learned.apply(book)), self.reason
+            except ValueError as exc:
+                return None, f'本期提取规则无法应用，请人工复核。{exc}'
         if not self.source:
             return None, self.reason
         source = self.source
@@ -213,7 +233,7 @@ class _Rule:
         return value, self.reason
 
 
-def _learn(key: str, rows: _PeriodRows, sources: list[_Source]) -> _Rule:
+def _history_rule(key: str, rows: _PeriodRows) -> _Rule:
     entries = [fields.get(key, (None, None)) for fields in rows.values()]
     labels = [name for name, _ in entries if name is not None]
     targets = tuple(amount for _, amount in entries)
@@ -224,47 +244,78 @@ def _learn(key: str, rows: _PeriodRows, sources: list[_Source]) -> _Rule:
         return _Rule(*args, '同一栏位编码的历史名称变化。')
     if len(set(targets)) < 3 or sum(bool(t) for t in targets) < 3:
         return _Rule(*args, '历史金额为常数或变化不足，至少需三种金额且有三期非零。')
+    return _Rule(*args, '')
+
+
+def _learn(rule: _Rule, sources: list[_Source], books: list[Ledger], learned: 'Learned | None') -> _Rule:
+    targets = rule.targets
     match = None
     for source in sources:
         for rate in _rates(source.amounts, targets):
             if any(money(value * rate) != target for value, target in zip(source.amounts, targets)):
                 continue
-            if match:
-                return _Rule(*args, '多个科目、方向或比例均通过回测，存在歧义。')
-            match = _Rule(*args, '各期回测分差为零，仍须人工确认业务口径和适用比例。', source, rate)
+            # Both paths use canonical account references and omit unit coefficients.
+            if match or (learned and learned.formula != rate_formula(account_ref(source.code, source.side), rate)):
+                return replace(rule, reason='多个科目、方向或比例均通过回测，存在歧义。')
+            match = replace(rule, reason='各期回测分差为零，仍须人工确认业务口径和适用比例。',
+                            source=source, rate=rate)
+    if learned:
+        try:
+            backtest = tuple(parse_amount(learned.apply(book)) for book in books)
+        except ValueError as exc:
+            return replace(rule, reason=f'提取规则历史回测失败。{exc}')
+        if backtest != targets:
+            return replace(rule, reason='提取规则历史回测存在差额，请核对取数口径。')
+        return replace(rule, learned=learned, backtest=backtest,
+                       reason=f'{learned.explanation}。各期回测分差为零，仍须人工确认业务口径。')
     if not match:
-        return _Rule(*args, '无完整、名称一致且逐期精确匹配的科目发生额或固定比例。')
+        return replace(rule, reason='无完整、名称一致且逐期精确匹配的科目发生额或固定比例。')
     if match.rate != 1:
         # A single large observation must not determine extra digits of the rate.
         amounts = match.source.amounts
         for i in range(len(targets)):
             rates = _rates(amounts[:i] + amounts[i+1:], targets[:i] + targets[i+1:])
             if rates != [match.rate]:
-                return _Rule(*args, '留一回测无法稳定确认同一比例，请核对历史差异。')
+                return replace(rule, reason='留一回测无法稳定确认同一比例，请核对历史差异。')
     return match
 
 
-def _review_entry(field: str, tax: str, rule: _Rule, periods: list[str], hits: list[dict],
-                  names: set[str]) -> dict:
-    """Only a unique, exact local match reaches this point. No amount rows leave the caller."""
+def _review_redactor(names: set[str], private_keys: set[str] | None) -> Callable[[str], str]:
+    if private_keys is not None:
+        from .discovery import proposal_redactor
+        return proposal_redactor(names, private_keys)
+
     def redact(text: str) -> str:
         for name in names:
             text = text.replace(name, '***')
         # Free text (including shared excerpts) may itself mention a balance or an identifier.
         return re.sub(r'\d+(?:[.,，．]\d+)*', '***', IDENTIFIERS.sub('***', text))
 
-    source = rule.source
-    code = IDENTIFIERS.sub('masked', source.code)
-    ref = account_ref(code, source.side)
-    direction = '借方' if source.side == 'debit' else '贷方'
-    formula = ref if rule.rate == 1 else f'{ref} * {rule.rate:f}'
+    return redact
+
+
+def _review_entry(field: str, tax: str, rule: _Rule, periods: list[str], hits: list[dict],
+                  redact: Callable[[str], str]) -> dict:
+    """Only a unique, exact local match reaches this point. No amount rows leave the caller."""
+    if rule.learned:
+        # Distinct aliases keep even identifier-like codes unambiguous after masking.
+        aliases = {ref: IDENTIFIERS.sub(f'masked{i}', ref) for i, ref in enumerate(rule.learned.labels, 1)}
+        formula = re.sub(r'\b\w+\b', lambda m: aliases.get(m[0], m[0]), rule.learned.formula)
+        sources = {aliases[ref]: redact(label) for ref, label in rule.learned.labels.items()}
+    else:
+        source = rule.source
+        code = IDENTIFIERS.sub('masked', source.code)
+        ref = account_ref(code, source.side)
+        direction = '借方' if source.side == 'debit' else '贷方'
+        formula = rate_formula(ref, rule.rate)
+        sources = {ref: f'{code} {redact(source.name)} · {direction}发生额'}
     entry = {
         'field': field, 'label': redact(rule.label), 'tax_rate_field': False, 'tax': redact(tax),
         'history': {'periods': periods.copy(), 'source': LEDGER_SOURCE,
                     'distinct_values': len(set(rule.targets)), 'zero_periods': rule.targets.count(0)},
         'is_ledger_cross_check': False, 'candidate_count': 1,
         'candidates': [{'id': 'c1', 'formula': formula,
-                        'sources': {ref: f'{code} {redact(source.name)} · {direction}发生额'},
+                        'sources': sources,
                         'errors_cents': [0] * len(periods), 'max_loo_error': '0'}],
     }
     if hits:
@@ -305,6 +356,16 @@ def _append(sheet, values):
     sheet.append(cells)
 
 
+def _learned_inputs(books: list[Ledger], rules) -> dict[str, tuple[Decimal, ...]]:
+    # A weighted formula may use a constant source omitted by the single-account search.
+    refs = {ref for rule, _, _ in rules if rule.learned for ref in rule.learned.labels}
+    if not refs:
+        return {}
+    return {ref: tuple(getattr(book.accounts[code], side) for book in books)
+            for code in books[0].accounts for side in ('debit', 'credit')
+            if (ref := account_ref(code, side)) in refs}
+
+
 def _workbook(book: Ledger, groups, notices: list[str], decisions: dict[str, Decision]) -> bytes:
     workbook = Workbook()
     draft = workbook.active
@@ -314,7 +375,7 @@ def _workbook(book: Ledger, groups, notices: list[str], decisions: dict[str, Dec
     _append(draft, (*_COLUMNS[:-1], '草稿金额', '人工复核原因', '公式', '历史依据', '复核笔记', '本期账表期间',
                     *review_columns))
     _append(evidence, ('税种', '栏位编码', '栏位名称', '历史期间', '申报金额', '来源发生额', '回测金额', '差额'))
-    for tax, periods, rules in groups:
+    for tax, periods, rules, inputs in groups:
         missing = 0
         for rule, references, field in rules:
             decision = decisions[field] if field else None
@@ -328,8 +389,14 @@ def _workbook(book: Ledger, groups, notices: list[str], decisions: dict[str, Dec
             _append(draft, (book.period, tax, rule.key, rule.label, amount, reason, formula,
                             '、'.join(periods), references, '、'.join(book.source_periods or (book.period,)), *review))
             for i, (period, target) in enumerate(zip(periods, rule.targets)):
-                base = rule.source.amounts[i] if rule.source else None
-                result = money(base * rule.rate) if base is not None else None
+                if rule.learned:
+                    labels = rule.learned.labels
+                    base = (inputs[next(iter(labels))][i] if len(labels) == 1 else
+                            '\n'.join(f'{label} {inputs[ref][i]:.2f}' for ref, label in labels.items()))
+                    result = rule.backtest[i]
+                else:
+                    base = rule.source.amounts[i] if rule.source else None
+                    result = money(base * rule.rate) if base is not None else None
                 _append(evidence, (tax, rule.key, rule.label, period, target, base, result,
                                    result - target if result is not None else None))
         notices.append(f'{book.period} {tax} 自定义草稿共 {len(rules)} 栏，{missing} 栏留空。请人工复核后填报。')
@@ -349,7 +416,8 @@ def _workbook(book: Ledger, groups, notices: list[str], decisions: dict[str, Dec
 def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], taxpayer: str | None,
                          notes: ReviewNotes, *, saved_fingerprint: str | None = None,
                          reviewer: Callable[[list[dict]], dict[str, Decision]] | None = None,
-                         share_notes: bool = False) -> tuple[dict[str, bytes], list[str]]:
+                         share_notes: bool = False, discovery=None,
+                         replay_mappings=(), strict_replay: bool = False) -> tuple[dict[str, bytes], list[str]]:
     """Return one review workbook per future period. Normalized rows store their fingerprint separately."""
     groups, declared = _read(files)
     declared = same_taxpayer((declared, saved_fingerprint))
@@ -361,6 +429,11 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
         raise ValueError('余额表期间无效。')
     index = _ledger_index(b for b in ledgers if b.source_kind == LEDGER_SOURCE and not b.cumulative)
     notices = []
+    # An empty final review can mean every candidate was rejected.
+    replay_only = (strict_replay or bool(replay_mappings)) and reviewer is None and discovery is None
+    if replay_only:
+        from .discovery import Discovery
+        discovery = Discovery(None, ReviewNotes(), list(replay_mappings), notices)
     if not declared or any(not b.taxpayer for b in index.values()):
         notices.append('自定义税表或余额表缺少纳税人识别号，请人工确认企业归属。')
     monthly = {p for p in index if p[4] == 'M'}
@@ -368,6 +441,7 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
     reports = {}
     current = {}
     payload = []
+    learned_by_field = {}
     names = {b.taxpayer_identity.name for b in ledgers if b.taxpayer_identity and b.taxpayer_identity.name}
     for (tax, frequency), history in sorted(groups.items()):
         periods = sorted(history)[-MAX_HISTORY:]
@@ -382,24 +456,46 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
         future = sorted(p for p in available[frequency] if p > periods[-1])
         if not future:
             notices.append(f'{tax} 历史已至 {periods[-1]}，请补充后续未申报期间的单期余额表。')
-            if reviewer is None:
+            if reviewer is None and discovery is None:
                 continue
         rows = {p: history[p] for p in periods}
-        sources = _sources(books)
+        keys = dict.fromkeys(k for fields in rows.values() for k in fields)
+        histories = [_history_rule(key, rows) for key in keys]
+        proposals = {}
+        if discovery is not None:
+            eligible = [rule for rule in histories if not rule.reason]
+            if replay_only:
+                # Only known keys can be validated without asking a proposer for new terms.
+                eligible = [r for r in eligible if (tax, r.key, frequency) in discovery.previous]
+            if eligible:
+                specs = [FieldSpec(rule.key, rule.label, tax) for rule in eligible]
+                targets = {rule.key: rule.targets for rule in eligible}
+                proposals = discovery.discover(specs, books, targets)
+        redact = _review_redactor(names, set(keys) if discovery is not None else None)
+        sources = [] if replay_only else _sources(books)
         rules = []
-        for key in dict.fromkeys(k for fields in rows.values() for k in fields):
-            rule = _learn(key, rows, sources)
-            hits = notes.search(FieldSpec(key, rule.label, tax), [rule.source.label] if rule.source else [])
+        for rule in histories:
+            key = rule.key
+            if discovery is not None and (tax, key) in discovery.blocked:
+                rule = replace(rule, reason='提取规则存在歧义或未通过校验，请人工复核。')
+            elif replay_only and not rule.reason and key not in proposals:
+                rule = replace(rule, reason='没有已确认的取数配置，请人工复核。')
+            elif not rule.reason:
+                rule = _learn(rule, sources, books, proposals.get(key))
+            hits = notes.search(FieldSpec(key, rule.label, tax), rule.source_labels)
             references = '\n'.join(f"{hit['ref']} {hit['text']}" for hit in hits)
             field = None
-            if reviewer is not None and rule.source is not None:
+            if reviewer is not None and (rule.source or rule.learned):
                 field = f'custom_{len(payload) + 1}'
-                payload.append(_review_entry(field, tax, rule, periods, hits if share_notes else [], names))
+                payload.append(_review_entry(field, tax, rule, periods, hits if share_notes else [], redact))
+                if rule.learned:
+                    learned_by_field[field] = rule.learned
             rules.append((rule, references, field))
         if reviewer is not None and not any(field for _, _, field in rules):
             cadence = '月报' if frequency == 'M' else '季报'
             notices.append(f'{tax}（{cadence}）没有可提交模型审阅的候选规则，未生成该税种草稿。请核对历史金额和科目口径。')
             continue
+        inputs = _learned_inputs(books, rules) if future else {}
         for period in future:
             try:
                 if period not in current:
@@ -407,8 +503,11 @@ def build_custom_reports(files: list[tuple[str, bytes]], ledgers: list[Ledger], 
             except ValueError as exc:
                 notices.append(f'{tax} {exc}')
                 continue
-            reports.setdefault(period, []).append((tax, periods, rules))
+            reports.setdefault(period, []).append((tax, periods, rules, inputs))
     decisions = _review(payload, reviewer) if payload else {}
+    for field, learned in learned_by_field.items():
+        if decisions[field].candidate_id == 'c1':
+            discovery.confirm(learned)
     output = {f'custom_{period}.xlsx': _workbook(current[period], reports[period], notices, decisions)
               for period in sorted(reports)}
     return output, notices

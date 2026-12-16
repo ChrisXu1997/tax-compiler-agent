@@ -112,6 +112,40 @@ class RuleCandidateTests(unittest.TestCase):
         ruleset, = compile_company_rules(history, returns, offline=True)
         self.assertTrue({BASE, DUE} <= set(ruleset.unresolved_fields))
 
+    def test_rounded_stamp_history_does_not_shift_the_rate_on_new_business(self):
+        books, returns = [], []
+        for quarter, base in enumerate(map(Decimal, (38425, 72025, 29625, 47150)), 1):
+            period = f"2025Q{quarter}"
+            books.append(ledger(period, base, Decimal(0)))
+            returns.append(Return(period, {BASE: base, DUE: money(base * STAMP_GOODS.rate)}))
+        rules = compile_company_rules(books, returns, offline=True)
+        due = next(rule for rule in rules[0].rules if rule.field == DUE)
+        self.assertEqual(due.tax_rate, STAMP_GOODS.rate)
+        current = ledger('2026Q1', Decimal(1000000), Decimal(0))
+        draft = execute_company([current], rules).drafts[0].draft
+        self.assertEqual(next(line.amount for line in draft.lines if line.field == DUE), Decimal('300.00'))
+
+        # v1.0 could store an estimated slope even when each filing agrees with 0.03%.
+        legacy = json.loads(dump_rulebook(rules))
+        for rule in legacy['rules']:
+            rule.pop('company_weights', None)
+        old = next(r for r in legacy['rules'] if r['field'] == DUE)
+        old.update(tax_rate='0.0003000600047965', formula='f_stamp_goods_base * 0.0003000600047965')
+        restored, = parse_rulebook(json.dumps(legacy).encode())
+        fixed = next(r for r in restored.rules if r.field == DUE)
+        self.assertEqual(fixed.tax_rate, STAMP_GOODS.rate)
+        self.assertIn('旧版', fixed.explanation)
+        old['backtest'][0]['expected'] = '11.54'
+        with self.assertRaises(ValueError):
+            parse_rulebook(json.dumps(legacy).encode())
+
+        # A one-cent discrepancy needs reconciliation, not a new fitted tax rate.
+        filed = returns[0].amounts
+        returns[0] = replace(returns[0], amounts=filed | {DUE: filed[DUE] + Decimal('0.01')})
+        mismatched, = compile_company_rules(books, returns, offline=True)
+        self.assertIn(DUE, mismatched.unresolved_fields)
+        self.assertNotIn(BASE, mismatched.unresolved_fields)
+
     def test_purchase_contract_basis_is_added_to_learned_taxable_sales_share(self):
         history, returns = self._purchase_history()
         rules = parse_rulebook(dump_rulebook(compile_company_rules(history, returns, offline=True)).encode())

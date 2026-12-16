@@ -79,5 +79,21 @@ class Formula:
             raise ValueError("公式运算失败，检查除数及数值范围。") from exc
 
 
+def weighted_formula(weights: dict[str, Decimal]) -> str:
+    """Canonical expression for AI-selected account movements. Never parse model code."""
+    if not 1 <= len(weights) <= 8:
+        raise ValueError('企业取数公式须包含 1 至 8 个来源。')
+    parts = []
+    for ref, weight in sorted(weights.items()):
+        if (not weight.is_finite() or not 0 < abs(weight) <= 1
+                or weight.normalize().as_tuple().exponent < -6):
+            raise ValueError('分摊系数须非零，绝对值不超过 1，最多六位小数。')
+        sign = (' - ' if weight < 0 else ' + ') if parts else ('-' if weight < 0 else '')
+        parts.append(sign + rate_formula(ref, abs(weight)))
+    expression = ''.join(parts)
+    Formula.parse(expression, set(weights))
+    return expression
+
+
 def rate_formula(source: str, rate: Decimal) -> str:
     return source if rate == 1 else f"{source} * {format(rate.normalize(), 'f')}"

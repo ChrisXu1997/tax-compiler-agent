@@ -3,7 +3,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 
-from .prompts import SYSTEM_PROMPT
 from pathlib import Path
 from typing import Literal
 
@@ -11,11 +10,14 @@ from filelock import FileLock, Timeout
 from pydantic import Field, ValidationError
 
 from .data_io import _add_ledger_export, atomic_write, merge_imported_return, parse_mixed_uploads
+from .discovery import Discovery, MappingRecord, Trial
+from .prompts import PROPOSAL_PROMPT, SYSTEM_PROMPT
 from .filing_verify import split_filed
 from .filing_workflow import (FilingRun, IncompleteHistory, Rules, compile_company_rules,
                               execute_company, validate_input_taxpayer)
 from .custom_report import build_custom_reports, merge_custom_history
 from .review_notes import ReviewNotes
+from .review_redaction import sanitize_review
 from .schema import DUE_FIELDS, Ledger, Return, RuleModel
 from .tax_executor import Line
 from .taxpayer import same_taxpayer
@@ -39,10 +41,14 @@ class Receipt(RuleModel):
     prompt_sha256: str
     share_notes: bool
     decisions: list[ReviewItem]
+    mappings: list[MappingRecord] = Field(default_factory=list)
+    proposal_prompt_sha256: str | None = None
 
 
 class Memory(RuleModel):
     last_receipt: Receipt | None = None
+    trials: list[Trial] = Field(default_factory=list)
+    mappings: list[MappingRecord] = Field(default_factory=list)
     version: Literal[1] = 1
     ledgers: list[Ledger] = Field(default_factory=list)
     returns: list[Return] = Field(default_factory=list)
@@ -53,6 +59,8 @@ class Memory(RuleModel):
     paused: list[str] = Field(default_factory=list)
     rulebook: str = ''
     pending: list[str] = Field(default_factory=list)
+    name_fingerprints: dict[str, int] = Field(default_factory=dict)
+    reviewed_workspace: bool = False
 
     def notes(self) -> ReviewNotes:
         # Keep import limits per batch. Reuse stable document numbers across batches.
@@ -73,9 +81,35 @@ class Memory(RuleModel):
                 lines.setdefault(line, f'D{number}-{ref.split("-")[1]}')
         return ReviewNotes(tuple((ref, line) for line, ref in lines.items()))
 
+    def protected_names(self, notes: ReviewNotes) -> set[str]:
+        """Recover only names embedded in local source labels or excerpts after reopening."""
+        missing = dict(self.name_fingerprints)
+        names = set()
+        if not missing:
+            return names
+        labels = {a.name for book in self.ledgers for a in book.accounts.values()}
+        labels.update(text for _, text in notes.lines)
+        labels.update(line for csv in self.custom for line in csv.splitlines())
+        for label in labels:
+            for width in set(missing.values()):
+                if not 1 <= width <= 160:
+                    continue
+                for i in range(len(label) - width + 1):
+                    fragment = label[i:i + width]
+                    digest = sha256(fragment.encode()).hexdigest()
+                    if digest in missing:
+                        names.add(fragment)
+                        del missing[digest]
+                        if not missing:
+                            return names
+        return names
+
     def add(self, files: list[tuple[str, bytes]], notices: list[str]) -> None:
         custom = []
         ledgers, returns, documents = parse_mixed_uploads(files, notice=notices.append, custom=custom)
+        for item in ledgers:
+            if item.taxpayer_identity and (name := item.taxpayer_identity.name):
+                self.name_fingerprints[sha256(name.encode()).hexdigest()] = len(name)
         validate_input_taxpayer((*self.ledgers, *self.returns, *ledgers, *returns), ())
         indexed = {}
         for item in self.ledgers + ledgers:
@@ -110,6 +144,8 @@ class Generation:
     feedback: tuple[str, ...]
     notes: ReviewNotes
     receipt: Receipt | None = None
+    mappings: tuple[MappingRecord, ...] = ()
+    trials: tuple[Trial, ...] = ()
 
     @property
     def reviewed(self) -> int:
@@ -136,8 +172,8 @@ def inventory(home: Path) -> Inventory:
 
 
 def _learn(memory: Memory, previous: Rules, notes: ReviewNotes, *, reviewer=None,
-           model: str | None = None, share_notes: bool = False) -> Rules:
-    options = dict(offline=reviewer is None, previous=previous, notes=notes,
+           model: str | None = None, share_notes: bool = False, discovery=None) -> Rules:
+    options = dict(offline=reviewer is None, previous=previous, notes=notes, discovery=discovery,
                    reviewer=reviewer, model=model, share_notes=share_notes and bool(notes.lines))
     memory.pending = []
     memory.paused = []
@@ -207,9 +243,11 @@ def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expe
     notes = memory.notes()
     write = bool(files or feedback or service is not None)
     reviewed = []
+    shared = notes if share_notes else ReviewNotes()
+    names = memory.protected_names(shared) if service is not None else set()
 
     def review(payload):
-        decisions = service.review(payload)
+        decisions = service.review(sanitize_review(payload, names))
         if decisions.keys() != {row['field'] for row in payload}:
             raise ValueError('模型未完整审阅提交的候选栏位。')
         for row in payload:
@@ -218,7 +256,12 @@ def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expe
         return decisions
 
     reviewer = review if service is not None else None
-    saved = (_learn(memory, previous, notes, reviewer=reviewer,
+    discovery = None
+    if service is not None:
+        discovery = Discovery(service.propose, shared, memory.mappings, notices, names=names)
+        if memory.trials or not custom or memory.returns:
+            memory.trials = discovery.trial(memory.ledgers, memory.returns, memory.trials)
+    saved = (_learn(memory, previous, notes, reviewer=reviewer, discovery=discovery,
                     model=service.model if service else None, share_notes=share_notes) if write else previous)
     if service is not None:
         reviewed_taxes = {item.tax for item in reviewed}
@@ -234,21 +277,30 @@ def _update(home: Path, files: list[tuple[str, bytes]], feedback: str = '', expe
     run = execute_company(memory.ledgers, rules) if rules else FilingRun((), ())
     books, issues = build_custom_reports(custom, memory.ledgers, taxpayer, notes,
                                          saved_fingerprint=memory.custom_fingerprint,
-                                         reviewer=reviewer, share_notes=share_notes)
+                                         reviewer=reviewer, share_notes=share_notes, discovery=discovery,
+                                         replay_mappings=memory.mappings if not write else (),
+                                         strict_replay=memory.reviewed_workspace and not write)
+    if discovery is not None:
+        # A completed review covers all saved history. A rejected mapping must not reappear on read.
+        memory.reviewed_workspace = True
+        current = {(m.tax, m.field, m.periods[-1][4]): m for m in discovery.confirmed}
+        memory.mappings = list(current.values())
+    active_mappings = memory.mappings
     if service is not None and not reviewed:
         if run.drafts or books:
             notices.append('没有可供模型审阅的候选。请补充有变化的历史账表与申报记录。')
         run, books = FilingRun((), run.notices), {}
     receipt = Receipt(reviewed_at=datetime.now().astimezone().isoformat(timespec='seconds'),
                       model=service.model, prompt_sha256=sha256(SYSTEM_PROMPT.encode()).hexdigest(),
-                      share_notes=share_notes, decisions=reviewed) if reviewed else None
+                      proposal_prompt_sha256=sha256(PROPOSAL_PROMPT.encode()).hexdigest(),
+                      share_notes=share_notes, decisions=reviewed, mappings=active_mappings) if reviewed else None
     if write:
         memory.last_receipt = receipt
         memory.rulebook = dump_rulebook(saved) if saved else ''
         revision = _store(path, memory)
     counts = len(memory.ledgers), len(memory.returns), len(memory.documents)
     return Generation(FilingRun(run.drafts, (*notices, *run.notices, *issues)), rules, books, counts,
-                      revision, tuple(memory.feedback), notes, receipt)
+                      revision, tuple(memory.feedback), notes, receipt, tuple(active_mappings), tuple(memory.trials))
 
 
 def generate_reviewed(home: Path, files: list[tuple[str, bytes]], service, *,

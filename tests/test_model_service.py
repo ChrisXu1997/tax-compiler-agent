@@ -20,6 +20,25 @@ PRIVATE = 'synthetic-ledger-data'
 PAYLOAD = [{'tax': 'test', 'field': 'one', 'candidates': [{'id': 'c1'}], 'label': PRIVATE}]
 
 
+def example_proposals(entries):
+    """Synthetic model fixture exclusively for the five-quarter examples."""
+    from core.proposal_types import Proposal, Term
+    result = {}
+    for row in entries:
+        field = row['field']
+        choices = {account['code'] for account in row['accounts']}
+        if field == 'stamp_goods_base' and {'1001', '6001'} <= choices:
+            terms = [Term(code='1001', side='debit', weight=None), Term(code='6001', side='credit', weight=None)]
+        elif field.startswith('custom_') and '6602.04' in choices:
+            terms = [Term(code='6602.04', side='debit', weight='1')]
+        elif field in {'stamp_goods_base', 'vat_goods_sales', 'vat_service_sales'} and '6001.01' in choices:
+            terms = [Term(code='6001.01', side='credit', weight=None)]
+        else:
+            terms = []
+        result[field] = Proposal(field=field, terms=terms, explanation='合成账套业务来源，请核实分摊。')
+    return result
+
+
 @contextmanager
 def endpoint(status=200, change=None, *, redirect=False):
     requests = []
@@ -36,7 +55,10 @@ def endpoint(status=200, change=None, *, redirect=False):
                          for row in entries]
             if change:
                 change(decisions)
-            text = json.dumps({'decisions': decisions})
+            if body['response_format']['json_schema']['name'] == 'tax_rule_proposals':
+                text = json.dumps({'proposals': [v.model_dump() for v in example_proposals(entries).values()]})
+            else:
+                text = json.dumps({'decisions': decisions})
             response = {'choices': [{'index': 0, 'finish_reason': 'stop',
                                      'message': {'role': 'assistant', 'content': text}}]}
             if status != 200:

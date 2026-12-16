@@ -158,7 +158,8 @@ def _training_ledgers(
 
 def compile_company_rules(ledgers: list[Ledger], returns: list[Return], *, offline: bool,
                           previous: Rules = (), notes: ReviewNotes = ReviewNotes(),
-                          share_notes: bool = False, reviewer=None, model: str | None = None) -> Rules:
+                          share_notes: bool = False, reviewer=None, model: str | None = None,
+                          discovery=None) -> Rules:
     validate_input_taxpayer((*ledgers, *returns), previous)
     taxpayer = same_taxpayer(item.taxpayer for item in (*ledgers, *returns))
     declarations = _return_index(returns)
@@ -245,7 +246,8 @@ def compile_company_rules(ledgers: list[Ledger], returns: list[Return], *, offli
                      snapshots, latest_snapshots(original_ledgers, source_periods), _open_quarter_snapshots(periods, original)))
     compiled = tuple(compile_rules(ledger_group, tax_returns, offline=offline, taxes=taxes, snapshots=snapshots,
                                    cumulative=ledger_history, previous=previous,
-                                   notes=notes, share_notes=share_notes, reviewer=reviewer, model=model).model_copy(
+                                   notes=notes, share_notes=share_notes, reviewer=reviewer, model=model,
+                                   discovery=discovery).model_copy(
                                        update={"taxpayer": taxpayer, "open_quarter": quarter_months})
                      for ledger_group, tax_returns, taxes, snapshots, ledger_history, quarter_months in jobs)
     validate_rulebook(compiled)

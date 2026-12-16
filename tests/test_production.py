@@ -16,6 +16,10 @@ class Reviewer:
     def __init__(self):
         self.calls = []
 
+    def propose(self, payload):
+        from test_model_service import example_proposals
+        return example_proposals(payload)
+
     def review(self, payload):
         self.calls.extend(payload)
         return {row['field']: Decision(field=row['field'], candidate_id=row['candidates'][0]['id'],
@@ -104,8 +108,24 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(notes.lines), 500)
         self.assertIn('499', notes.search(FORM_BY_KEY['vat_service_sales'], [])[0]['text'])
 
+    def test_model_abstention_cannot_be_replaced_by_matching_ledger_prefixes(self):
+        from core.proposal_types import Proposal
+        self.model.propose = lambda rows: {row['field']: Proposal(field=row['field'], terms=[],
+                                         explanation='无法确认口径') for row in rows}
+        result = self.run_ai(self.files)
+        self.assertFalse(result.mappings or result.custom)
+        excluded = {'stamp_goods_base', 'vat_service_sales', 'vat_goods_sales'}
+        self.assertFalse(excluded & {rule.field for group in result.rules for rule in group.rules})
+        self.assertIn('无法确认口径', str(result.run.notices))
+
     def test_missing_standard_evidence_is_not_covered_by_custom_review(self):
-        with patch('core.rule_compiler.find_candidates', return_value=([], {})):
+        from core.proposal_types import Proposal
+        propose = self.model.propose
+        def custom_only(rows):
+            return {k: (v if k.startswith('custom_') else Proposal(field=k, terms=[], explanation='依据不足'))
+                    for k, v in propose(rows).items()}
+        with patch('core.rule_compiler.find_candidates', return_value=([], {})), \
+                patch.object(self.model, 'propose', side_effect=custom_only):
             result = self.run_ai(self.files)
         self.assertFalse(result.run.drafts)
         self.assertTrue(result.custom)
@@ -115,7 +135,11 @@ class ProductionTests(unittest.TestCase):
         from test_model_service import endpoint
         with endpoint() as (service, requests):
             result = generate_reviewed(self.home, self.files, service, share_notes=True)
-        sent = [row for _, _, request in requests for row in json.loads(request['messages'][-1]['content'])]
+        rows = [row for _, _, request in requests for row in json.loads(request['messages'][-1]['content'])]
+        sent = [row for row in rows if 'candidates' in row]
+        self.assertEqual({r['field'] for r in rows if 'accounts' in r},
+                         {'stamp_goods_base', 'vat_goods_sales', 'vat_service_sales', 'custom_1'})
+        self.assertEqual(len(result.mappings), 4)
         self.assertEqual(result.reviewed, len(sent))
         self.assertTrue(all(len(json.loads(r['messages'][-1]['content'])) <= 8 for _, _, r in requests))
         self.assertTrue(any('notes' in row for row in sent))

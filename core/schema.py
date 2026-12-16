@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .formula import rate_formula
 from .periods import MONTHS_PER_QUARTER, open_quarter_months
 from .taxpayer import FINGERPRINT_PATTERN, TaxpayerIdentity, same_taxpayer
 
@@ -290,7 +291,7 @@ STAMP_FORM = {
     STAMP_GOODS: (
         FieldSpec(STAMP_GOODS.base, "买卖合同计税依据", STAMP, REVENUE_PREFIXES, ("credit", "debit")),
         FieldSpec(STAMP_GOODS.due, "买卖合同应纳印花税", STAMP,
-                  form_sources=(STAMP_GOODS.base,), tax_rate=True),
+                  form_sources=(STAMP_GOODS.base,), tax_rate=True, fixed_rate=STAMP_GOODS.rate),
     ),
     STAMP_RENT: (
         FieldSpec(STAMP_RENT.base, "租赁合同计税依据", STAMP,
@@ -483,8 +484,18 @@ class HistoricalCheck(RuleModel):
     calculated: Decimal
 
 
+def accepts_company_formula(spec: FieldSpec) -> bool:
+    """Only accounting bases may use a private mapping. Keep statutory dependencies intact."""
+    return (not (spec.direct_account or spec.audit or spec.form_sources or spec.tax_rate)
+            and (spec.key == STAMP_GOODS.base or spec.key in {item.key for item in (
+                *VAT_LEGACY_SALES_FORM, *SMALL_FORM, *UNIFIED_SMALL_FORM, VAT_UNIFIED_SALES,
+                *(pair[0] for pair in UNIFIED_GENERAL_SALES_FORM.values()),
+            )}))
+
+
 class Rule(RuleModel):
     field: str
+    company_weights: dict[str, Decimal] | None = Field(default=None, min_length=1, max_length=8)
     formula: str = Field(min_length=1, max_length=512)
     tax_rate: Decimal | None
     confidence: float = Field(ge=0, le=1)
@@ -679,8 +690,11 @@ class RuleSet(RuleModel):
                 raise ValueError(f"{spec.label}缺少零发生额规则的历史证据。")
             if spec.tax_rate != (rule.tax_rate is not None):
                 raise ValueError(f"{rule.field} 的税率元数据无效。")
+            if rule.tax_rate is not None:
+                if not 0 < rule.tax_rate <= 1:
+                    raise ValueError(f"{rule.field} 的税率必须大于 0 且不超过 1。")
+                if rule.formula != rate_formula(form_ref(spec.form_sources[0]), rule.tax_rate):
+                    raise ValueError(f"{spec.label}的规则无效。税率与公式不一致。")
             if spec.fixed_rate is not None and (rule.tax_rate != spec.fixed_rate or rule.loo_max_error != 0
                     or any(check.expected < 0 or check.expected != check.calculated for check in rule.backtest)):
                 raise ValueError(f"{spec.label}须按适用税率精确匹配历史申报金额。")
-            if rule.tax_rate is not None and not 0 < rule.tax_rate <= 1:
-                raise ValueError(f"{rule.field} 的税率必须大于 0 且不超过 1。")
